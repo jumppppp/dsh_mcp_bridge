@@ -51,3 +51,11 @@ capabilities 的目录信息不证明工具已被 Agent 实际调用。区分配
 界面任务/Web 会话详情提供“待处理交互”，通过同一 HTTP MCP 归属进程读写，避免面板与 MCP 各自观察连接拿错请求。
 
 需要从任务开始接收问题时，先用 dsh_session.create 建立空会话，保存返回的 id，interaction_enable 后再用 dsh_message.send 发送首条任务。直接 submit 创建并执行后才启用，可能错过早期阻塞问题；不要因此重放任务。已超时的问题用 interactions 查原生 continued 投影后补答。
+
+## 2.0.2 数据目录、超时与创建会话
+
+- 桥接运行数据默认在程序目录 `data/`（state/config/backups），可用 `DSH_SUBAGENT_STATE` / `DSH_SUBAGENT_DATA` / `DSH_BACKUP_DIR` 覆盖；不再写 AppData。迁移/换机时整目录带走。
+- `dsh_session.create` 可能因 DSH 插件/模型初始化耗时 **30–52 秒**；桥接默认 RPC 超时 60 秒（`DSH_WEB_RPC_TIMEOUT`），create 专用 180 秒（`DSH_WEB_CREATE_TIMEOUT`）。超时报错会提示“可能仍在执行”。
+- 创建超时/报错后，先 `dsh_session(action="list")` 确认是否已创建（常见 blank 会话），不要重复调用 create，避免堆积。
+- 等待创建不要用固定 sleep；拿到返回的 sessionId 后立即保存。
+- 打包/备份/还原/跨机校验只在控制面板执行，MCP 工具不提供这些写操作；任务中不要调用还原或重启服务。

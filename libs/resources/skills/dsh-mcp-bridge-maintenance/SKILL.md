@@ -76,3 +76,11 @@ python -B tests/live_v2_acceptance.py --transport http
 正常停止 HTTP 桥接时，waiting_approval 和 waiting_input 都是活动状态；数据库无法只读核实活动数时也应拒绝停止。不要把页面没有运行中的工具或查询失败当成空闲。等待任务及人工审批结束，再正常重启面板和 HTTP 服务，核对两者加载版本一致，不能只重启面板。
 
 排查重启后暂时失联时，检查活动记录 owner_pid 是否仍指向已退出的旧桥接。续聊和 continued 补答成功入队应记录当前观察归属；被动状态同步只能修复已退出的归属，不能抢占其他存活观察进程。不要直接修改生产状态数据库来伪装重连或任务完成。
+
+## 2.0.2 数据目录、超时与备份
+
+- 默认数据目录是**项目内 `data/`**（`platform.locations()`：state/config/backups），环境变量 `DSH_SUBAGENT_DATA`、`DSH_SUBAGENT_STATE`、`DSH_BACKUP_DIR` 覆盖。不要恢复 AppData 默认。
+- `WebClient.rpc(method, args, timeout=None)`：默认 60 秒（`DSH_WEB_RPC_TIMEOUT`），`session/create` 180 秒（`DSH_WEB_CREATE_TIMEOUT`）。`httpx.TimeoutException` 必须转成明确错误，禁止输出空消息（`failed: `）。
+- `session/create` 超时后会话可能已创建：先查 `session/list`，不要立即重试；连续重试会拖慢 DSH Web。
+- 备份：分类打包、`manifest.json` + sha256、对比、还原（先安全备份）、跨机校验与安全修复（目录/token/凭据）；对应测试 `tests/test_dsh_pack.py`、`tests/test_migration.py`（发布包不含 tests）。
+- 验收：`python tests/run_acceptance.py` 覆盖 guards/preferences/secrets/panel/app/stall/js/pack/migration；`--live` 才跑真实 MCP，且不得重启正式服务。
