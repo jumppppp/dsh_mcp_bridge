@@ -89,7 +89,8 @@ class WebClient:
         self.error: Exception | None = None
         self._reader_task: asyncio.Task | None = None
 
-    async def rpc(self, method: str, args: dict) -> dict:
+    async def rpc(self, method: str, args: dict, timeout: float | None = None) -> dict:
+        """Call one DSH Web RPC; ``timeout`` overrides the default budget."""
         url = f"{self.credentials.origin}/api/{method}"
         headers = {
             "cookie": self.credentials.cookie,
@@ -102,11 +103,19 @@ class WebClient:
             "method": method,
             "payload": {"args": args},
         }
-        async with httpx.AsyncClient(timeout=30.0, **http_options(self.credentials.origin)) as client:
-            response = await client.post(url, headers=headers, json=body)
-            if response.status_code >= 400:
-                raise RuntimeError(f"DSH Web {method}: HTTP {response.status_code}")
-            data = response.json()
+        budget = float(timeout if timeout is not None
+                       else os.environ.get("DSH_WEB_RPC_TIMEOUT", "60"))
+        try:
+            async with httpx.AsyncClient(timeout=budget, **http_options(self.credentials.origin)) as client:
+                response = await client.post(url, headers=headers, json=body)
+        except httpx.TimeoutException:
+            raise RuntimeError(
+                "DSH Web {}: timeout after {:g}s (server may still be executing)".format(method, budget)) from None
+        except httpx.HTTPError as error:
+            raise RuntimeError("DSH Web {}: network error {}: {}".format(method, type(error).__name__, error)) from error
+        if response.status_code >= 400:
+            raise RuntimeError(f"DSH Web {method}: HTTP {response.status_code}")
+        data = response.json()
         result = (data or {}).get("result") or {}
         if not result.get("ok"):
             error = result.get("error") or {}
@@ -325,7 +334,8 @@ class ExternalSessions:
         elif cwd:
             request["cwd"] = cwd
         try:
-            result = await client.rpc("session/create", {"request": request})
+            result = await client.rpc("session/create", {"request": request},
+                                      timeout=float(os.environ.get("DSH_WEB_CREATE_TIMEOUT", "180")))
         except Exception as error:  # noqa: BLE001
             raise RuntimeError("Web API session/create failed: {}".format(error)) from error
         # result contains the created session identity
