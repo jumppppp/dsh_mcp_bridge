@@ -84,3 +84,10 @@ python -B tests/live_v2_acceptance.py --transport http
 - `session/create` 超时后会话可能已创建：先查 `session/list`，不要立即重试；连续重试会拖慢 DSH Web。
 - 备份：分类打包、`manifest.json` + sha256、对比、还原（先安全备份）、跨机校验与安全修复（目录/token/凭据）；对应测试 `tests/test_dsh_pack.py`、`tests/test_migration.py`（发布包不含 tests）。
 - 验收：`python tests/run_acceptance.py` 覆盖 guards/preferences/secrets/panel/app/stall/js/pack/migration；`--live` 才跑真实 MCP，且不得重启正式服务。
+
+## DSH Web 托管启动：stdin 必须保持打开（2.0.2+）
+
+- `web_worker` 启动 DSH Web 时**不能**用 `stdin=DEVNULL`：内置 stdio MCP 插件（如 DrawIO）会读到 EOF 立即退出，DSH 的 `announceReady()` 不完成，**不打印带 token 的启动 URL**。
+- 现象：面板启动 Web 后约 60 秒被判定超时并终止，`web-exit.json` 记录 `exit_code: 1`，日志末尾 `[MCP-DrawIO] ... stdin ended`；手动 `dsh web` 却正常（控制台 stdin 是打开的）。
+- 修复：子进程用 `stdin=subprocess.PIPE` 并保持不关闭，退出清理时再 `child.stdin.close()`。
+- 回归验证：临时 state/home 启动 worker，10 秒内 `web_launch.json` 应出现 `url`；对照实验：DEVNULL 无 URL、PIPE 立即有 URL。

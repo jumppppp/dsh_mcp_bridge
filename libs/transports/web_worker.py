@@ -55,8 +55,11 @@ def run(state: Path, port: int, home: str, extra_args: list[str] | None = None):
         with log_file.open("w", encoding="utf-8") as _header:
             _header.write("=== started " + time.strftime("%Y-%m-%dT%H:%M:%S")
                           + " :: " + display + " ===\n")
+        # Keep stdin open: embedded stdio MCP plugins (e.g. DrawIO) exit on EOF,
+        # which prevents DSH from announcing its launch URL and makes the
+        # supervised startup look hung until the readiness timeout.
         child = subprocess.Popen(command,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
             env={**os.environ, "DSH_HOME": home},
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -90,6 +93,11 @@ def run(state: Path, port: int, home: str, extra_args: list[str] | None = None):
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait(timeout=5)
+        if child is not None and child.stdin is not None:
+            try:
+                child.stdin.close()
+            except OSError:
+                pass
         if reader:
             reader.join(timeout=5)
         if child is not None:
