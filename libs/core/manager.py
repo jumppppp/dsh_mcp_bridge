@@ -22,6 +22,7 @@ from pathlib import Path
 
 from .config import RuntimeConfig, context_limit_tokens
 from .policy import KNOWN_PERMISSION_PRESETS
+from . import event_codec
 from ..transports.external import ExternalSessions
 
 ACTIVE = ("queued", "starting", "running", "waiting_approval", "waiting_input", "interrupting")
@@ -412,7 +413,7 @@ class Manager:
     def event(self, agent_id: str, event_type: str, data: dict) -> None:
         self.db.execute(
             "INSERT INTO events(agent, time, type, data) VALUES (?,?,?,?)",
-            (agent_id, _now(), event_type, json.dumps(data, ensure_ascii=False)),
+            (agent_id, _now(), event_type, event_codec.encode(data)),
         )
         self.db.commit()
 
@@ -444,7 +445,7 @@ class Manager:
                 (agent_id, after, limit),
             ).fetchall()
         items = [
-            {"seq": r[0], "time": r[1], "type": r[2], "data": json.loads(r[3])}
+            {"seq": r[0], "time": r[1], "type": r[2], "data": event_codec.decode(r[3])}
             for r in rows
         ]
         return {"events": items, "next_cursor": items[-1]["seq"] if items else after}
@@ -529,7 +530,7 @@ class Manager:
 
         items: list[dict] = []
         for r in rows:
-            data = json.loads(r[3])
+            data = event_codec.decode(r[3])
             kind = r[2]
             if kind == "turn/end" and (data.get("reason") or {}).get("kind") == "completed":
                 prev = self.db.execute(
@@ -539,7 +540,7 @@ class Manager:
                 ).fetchone()
                 if prev and prev[0] == "assistant/message":
                     try:
-                        prev_data = json.loads(prev[1])
+                        prev_data = event_codec.decode(prev[1])
                         data = {**data, "final_text": prev_data.get("text") or ""}
                     except ValueError:
                         pass
@@ -1467,7 +1468,7 @@ class Manager:
                     same_gap = False
                     if prev:
                         try:
-                            same_gap = json.loads(prev[0]).get("since") == updated
+                            same_gap = event_codec.decode(prev[0]).get("since") == updated
                         except (ValueError, TypeError):
                             same_gap = False
                     if not same_gap:
@@ -1730,7 +1731,22 @@ class Manager:
 
         # 启动时立即尝试回收（旧进程的长快照在重启后已消失）
         self._db_checkpoint(truncate=True)
+        self._db_optimize()
         threading.Thread(target=loop, name="dsh-db-maintenance", daemon=True).start()
+
+    def _db_optimize(self) -> None:
+        """轻量维护：优化查询计划；若已启用增量 vacuum 则回收空闲页。
+
+        不对 auto_vacuum=0 的库自动 VACUUM：那会重写整库并短暂锁表，
+        由 `python main.py db vacuum --yes` 在停机窗口显式执行。
+        """
+        try:
+            self.db.execute("PRAGMA optimize")
+            mode = self.db.execute("PRAGMA auto_vacuum").fetchone()
+            if mode and int(mode[0]) == 2:
+                self.db.execute("PRAGMA incremental_vacuum(500)")
+        except Exception:  # noqa: BLE001
+            pass
 
     async def shutdown(self) -> None:
         self._stop_watchdog()

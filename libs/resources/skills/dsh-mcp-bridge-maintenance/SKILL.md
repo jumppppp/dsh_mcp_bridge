@@ -91,3 +91,9 @@ python -B tests/live_v2_acceptance.py --transport http
 - 现象：面板启动 Web 后约 60 秒被判定超时并终止，`web-exit.json` 记录 `exit_code: 1`，日志末尾 `[MCP-DrawIO] ... stdin ended`；手动 `dsh web` 却正常（控制台 stdin 是打开的）。
 - 修复：子进程用 `stdin=subprocess.PIPE` 并保持不关闭，退出清理时再 `child.stdin.close()`。
 - 回归验证：临时 state/home 启动 worker，10 秒内 `web_launch.json` 应出现 `url`；对照实验：DEVNULL 无 URL、PIPE 立即有 URL。
+
+## 状态库体积治理（2.0.3+）
+
+- 事件大字段写入前压缩：`event_codec.encode/decode`，`z1:` + zlib(base64)；单条 >64KB 截断并标记 `_truncated`。读取必须走 decode（manager.events/public_events/stalled 查询已接）。
+- `python main.py db stats|checkpoint|vacuum --yes`：只读统计 / WAL 回收 / 停机窗口 VACUUM。`auto_vacuum=INCREMENTAL` 时维护循环每 5 分钟执行一次增量回收。
+- 事件 payload 格式向后兼容：旧 JSON 原样可读；迁移脚本按 `LENGTH(data)>=2048` 压缩存量，不改 seq/agent/time/type。
