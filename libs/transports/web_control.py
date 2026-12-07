@@ -73,7 +73,7 @@ class WebControl:
             self._update(identity,"checking")
             result=web_launch.launch(self.state,port,on_progress=lambda phase:self._update(identity,phase))
             self._update(identity,"authenticating")
-            deadline=time.monotonic()+15
+            deadline=time.monotonic()+45
             delay=.1
             while True:
                 if web_launch._port_in_use(port) and web_launch.probe_token(result.get("url") or "",timeout=2).get("ok"):

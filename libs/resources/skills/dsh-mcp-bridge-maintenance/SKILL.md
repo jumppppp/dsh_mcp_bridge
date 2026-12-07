@@ -97,3 +97,9 @@ python -B tests/live_v2_acceptance.py --transport http
 - 事件大字段写入前压缩：`event_codec.encode/decode`，`z1:` + zlib(base64)；单条 >64KB 截断并标记 `_truncated`。读取必须走 decode（manager.events/public_events/stalled 查询已接）。
 - `python main.py db stats|checkpoint|vacuum --yes`：只读统计 / WAL 回收 / 停机窗口 VACUUM。`auto_vacuum=INCREMENTAL` 时维护循环每 5 分钟执行一次增量回收。
 - 事件 payload 格式向后兼容：旧 JSON 原样可读；迁移脚本按 `LENGTH(data)>=2048` 压缩存量，不改 seq/agent/time/type。
+
+## DSH Web 启动超时（2.0.3+）
+
+- 托管启动默认等待 **240 秒**（`DSH_WEB_START_TIMEOUT` 可调）；认证等待 45 秒。首次启动可能因 memos embedding 模型下载、windows-mcp 冷启动等超过 60 秒。
+- 超时会终止本次实例并提示调大 `DSH_WEB_START_TIMEOUT`；日志在 `data/state/web-launch.log`，退出信息在 `web-exit.json`。
+- 若 3080 已有实例在跑，面板应“连接”而不是再启动；不要同时用同一 DSH_HOME 起多个实例。

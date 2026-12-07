@@ -187,18 +187,10 @@ def stop_managed(state: Path) -> dict:
 
 
 def _dsh_cli() -> list[str]:
-    import shutil
-
-    from ..core.runtime021 import dsh_root
-
-    candidate = dsh_root() / "lib" / "bin.js"
+    candidate = Path("D:/npm_install/node_modules/@deepseek-ai/dsh/lib/bin.js")
     if candidate.is_file():
         return ["node", str(candidate)]
-    found = shutil.which("dsh")
-    if found:
-        return [found]
-    raise RuntimeError(
-        "cannot locate the DSH CLI; set DSH_INSTALL_ROOT or ensure `dsh` is on PATH")
+    raise RuntimeError("cannot locate the DSH CLI (D:/npm_install/.../bin.js)")
 
 
 def _port_in_use(port: int) -> bool:
@@ -308,6 +300,14 @@ def status(state: Path, probe: bool = False) -> dict:
     }
 
 
+def _log_has_listening(state: Path) -> bool:
+    try:
+        text = (Path(state) / "web-launch.log").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return "listening on" in text
+
+
 def launch(state: Path, port: int = 3080, on_progress=None) -> dict:
     """Start a detached supervisor; the panel never owns the Web output pipe."""
     import sys
@@ -342,26 +342,35 @@ def launch(state: Path, port: int = 3080, on_progress=None) -> dict:
         # Retain and reap the owned process handle without binding its lifetime
         # or standard streams to the launching panel.
         threading.Thread(target=worker.wait, daemon=True, name="dsh-worker-reaper").start()
-        deadline = time.monotonic() + 60
+        budget = float(os.environ.get("DSH_WEB_START_TIMEOUT", "240"))
+        deadline = time.monotonic() + budget
         delay = 0.05
+        started = time.monotonic()
+        last_phase = ""
         while time.monotonic() < deadline:
             try:
                 record = read_secret_json(_file(state))
             except (OSError, ValueError, RuntimeError):
                 record = {}
-            if record.get("worker_pid") == worker.pid:
-                emit("waiting_address")
             if record.get("worker_pid") == worker.pid and record.get("url"):
                 return {key: record[key] for key in ("url", "port", "pid", "started_at")}
             if worker.poll() is not None:
                 raise RuntimeError("DSH Web supervisor exited before readiness; inspect redacted web-launch.log")
+            elapsed = int(time.monotonic() - started)
+            phase = "listening" if _log_has_listening(state) else "waiting_address"
+            if phase != last_phase or elapsed % 5 == 0:
+                last_phase = phase
+                emit(phase + " {}s".format(elapsed))
             time.sleep(delay)
             delay = min(delay * 2, 0.5)
         try:
             stop_managed(state)
         except Exception:
             pass
-        raise TimeoutError("DSH Web did not become ready within 60 seconds")
+        raise TimeoutError(
+            "DSH Web did not print its launch URL within {:g}s; the instance was stopped. "
+            "Increase DSH_WEB_START_TIMEOUT (e.g. 300) and retry, or start `dsh web` manually "
+            "and connect its URL. See data/state/web-launch.log".format(budget))
 
 
 def save_url(state: Path, url: str) -> dict:
