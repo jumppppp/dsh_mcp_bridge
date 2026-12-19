@@ -200,10 +200,25 @@ def _pid_has_visible_window(pid: int) -> bool:
         return True
 
 
+def _signal_voice_reveal(pid: int) -> bool:
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenEventW(0x0002, False, "dsh-mcp-voice-reveal-{}".format(pid))
+        if not handle:
+            return False
+        kernel32.SetEvent(handle)
+        kernel32.CloseHandle(handle)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def ensure_voice() -> bool:
     pid = _read_pid("voice.pid")
     if _pid_alive(pid):
         if _pid_has_visible_window(pid):
+            _signal_voice_reveal(pid)
             return False
         # Ghost state: process alive but its window is closed/hidden (e.g. Qt.Tool
         # close without quit, or close blocked on network). Replace it.

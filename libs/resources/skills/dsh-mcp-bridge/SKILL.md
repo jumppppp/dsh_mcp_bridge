@@ -132,3 +132,17 @@ capabilities 的目录信息不证明工具已被 Agent 实际调用。区分配
 - `ollama_correct` 拒绝时也返回实际模型、最后尝试的 tok/s 与 eval_count；`optimize` 增加 `llm_attempted_model/llm_tokens_per_second/llm_eval_count/llm_seconds`；`/api/voice/llm/test` 返回真实模型与速度。
 - 面板测试结果：未采用时说明“模型输出未通过保留原意校验（仅保留约 N% 有效内容），已回退规则整理”，并保留完整 `llm_attempt` 日志（coverage/missing/output_preview）。
 - 模型下拉过滤含 `embed` 的嵌入模型，避免误选 embeddinggemma；推荐 gemma3:latest（短文本清理），长上下文提示词优化另需 DeepSeek V4 级模型。
+
+
+### 重复发送确认（2.0.12）
+
+- 语音窗口记录**上一次成功发送**的完整 payload 指纹（会话、原话、整理、附加提示词、模式、工作区等）。
+- 如果下一次点击“发送”时内容与指纹完全一致且目标会话相同，弹出 `QMessageBox.question`：“该内容已向当前会话发送过一次，是否仍然再发送一次？”；用户点“否”取消，点“是”才发送。
+- 发送中禁用“发送/重新整理”，失败后恢复按钮；成功后再更新指纹。
+
+
+### 托盘激活未置顶窗口（2.0.12）
+
+- 语音窗口进程在 `main()` 创建 Windows 命名事件 `dsh-mcp-voice-reveal-<pid>`（CreateEventW），并每 300ms 轮询 `WaitForSingleObject`；一旦触发就 `showNormal/show/raise_/activateWindow/SetForegroundWindow`。
+- 托盘左键/双击或“语音输入…”：若 `voice.pid` 存活且有可见窗口，调用 `_signal_voice_reveal(pid)`（OpenEventW+SetEvent），不再仅提示“已在运行”；若未运行则启动新窗口；若进程僵死（无可见窗口）则清理并重启。
+- 实测：_signal_voice_reveal 对已运行进程发送事件后，voice.log 记录 `reveal_from_tray`，窗口提升到前台。

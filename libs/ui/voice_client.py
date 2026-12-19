@@ -58,6 +58,13 @@ def _icon(name: str) -> QIcon:
     return QIcon(os.path.join(_ICON_DIR, name + ".svg"))
 
 
+_REVEAL_EVENT_NAME = "dsh-mcp-voice-reveal-{}"
+
+
+def _reveal_event_name() -> str:
+    return _REVEAL_EVENT_NAME.format(os.getpid())
+
+
 def _client_log(event: str, **fields) -> None:
     """Append a JSON line to state/voice.log (client source, same file as panel logs)."""
     try:
@@ -560,6 +567,8 @@ class VoiceWindow(QWidget):
         self._opt_base = ""
         self._auto_note = False
         self._global_prompt_dirty = False
+        self._last_sent = None
+        self._pending_send = False
         idle = self.settings.get("idle_stop") or {}
         self.idle_stop_enabled = bool(idle.get("enabled", True))
         try:
@@ -1299,9 +1308,10 @@ class VoiceWindow(QWidget):
         if not hasattr(self, "reopt_btn"):
             return
         busy = bool(getattr(self, "recording", False)) or self.mic.mode == "busy"
-        self.reopt_btn.setEnabled(bool(self.original_edit.toPlainText().strip()) and not busy)
+        pending = bool(getattr(self, "_pending_send", False))
+        self.reopt_btn.setEnabled(bool(self.original_edit.toPlainText().strip()) and not busy and not pending)
         self.send_btn.setEnabled(bool(self.original_edit.toPlainText().strip()
-                                      or self.optimized_edit.toPlainText().strip()) and not busy)
+                                      or self.optimized_edit.toPlainText().strip()) and not busy and not pending)
 
     # -- floating ball (minimize) ----------------------------------------
     def _sync_ball(self) -> None:
@@ -1512,12 +1522,17 @@ class VoiceWindow(QWidget):
             self._sync_ball()
             self.send_btn.setEnabled(bool(self.original_edit.toPlainText().strip() or self.optimized_edit.toPlainText().strip()))
         elif kind == "sent":
-            self._flash(str(payload))
+            info = payload if isinstance(payload, dict) else {"message": str(payload)}
+            self._flash(str(info.get("message") or "已发送"))
+            if info.get("fingerprint"):
+                self._last_sent = info["fingerprint"]
+                self._last_sent_sid = info.get("sid") or ""
+            self._pending_send = False
             self.state_label.setText("已发送")
             self.dot.setStyleSheet("color:#22C55E; font-size:10px; background:transparent;")
             self.mic.set_mode("idle")
             self._sync_ball()
-            self.send_btn.setEnabled(True)
+            self._update_action_buttons()
 
     # -- recording -------------------------------------------------------
     def toggle_recording(self) -> None:
@@ -1813,7 +1828,6 @@ class VoiceWindow(QWidget):
         if not original and not optimized:
             QMessageBox.information(self, "没有内容", "请先录音并转写")
             return
-        self._save_session_texts()
         payload = {
             "session_id": str(session.get("session_id") or ""),
             "title": str(session.get("title") or session.get("name") or ""),
@@ -1824,6 +1838,21 @@ class VoiceWindow(QWidget):
             "original": original,
             "optimized": optimized,
         }
+        fingerprint = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        if self._last_sent == fingerprint and self._last_sent_sid == payload["session_id"]:
+            answer = QMessageBox.question(
+                self, "重复发送确认",
+                "该内容已向当前会话发送过一次，是否仍然再发送一次？\n\n"
+                "会话：{}\n内容长度：{} 字".format(
+                    str(session.get("title") or payload["session_id"])[:40],
+                    len(original) + len(optimized)),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                self._flash("已取消重复发送")
+                return
+        self._save_session_texts()
+        self._pending_send = True
         self.send_btn.setEnabled(False)
         self.state_label.setText("发送中…")
 
@@ -1833,10 +1862,13 @@ class VoiceWindow(QWidget):
                 mode = "插话" if payload["mode"] == "steer" else "队列"
                 _client_log("send_client", ok=True, session_id=payload["session_id"], mode=payload["mode"],
                             chars=len(original) + len(optimized))
-                self._events.emit("sent", "已发送（{}）到 {}".format(mode, payload["session_id"][:14]))
+                self._events.emit("sent", {"message": "已发送（{}）到 {}".format(mode, payload["session_id"][:14]),
+                                          "fingerprint": fingerprint, "sid": payload["session_id"]})
             except Exception as error:  # noqa: BLE001
                 _client_log("send_client", ok=False, session_id=payload["session_id"],
                             mode=payload["mode"], error=str(error)[:200])
+                self._pending_send = False
+                self._update_action_buttons()
                 self._events.emit("error", "发送失败：" + str(error)[:140])
         threading.Thread(target=work, daemon=True).start()
 
@@ -1855,7 +1887,16 @@ def main(argv: list[str] | None = None) -> int:
         existing = _voice_read_pid("voice.pid")
         if existing and existing != os.getpid() and _voice_pid_alive(existing):
             if _pid_has_visible_window(existing):
-                _client_log("duplicate_instance", existing=existing)
+                _client_log("duplicate_instance_reveal", existing=existing)
+                try:
+                    import ctypes
+                    handle = ctypes.windll.kernel32.OpenEventW(
+                        0x0002, False, _REVEAL_EVENT_NAME.format(existing))
+                    if handle:
+                        ctypes.windll.kernel32.SetEvent(handle)
+                        ctypes.windll.kernel32.CloseHandle(handle)
+                except Exception as error:  # noqa: BLE001
+                    _client_log("reveal_signal_error", existing=existing, error=str(error)[:120])
                 return 0
             try:
                 os.kill(existing, signal.SIGTERM)
@@ -1885,6 +1926,37 @@ def main(argv: list[str] | None = None) -> int:
     app.setFont(QFont("Microsoft YaHei UI", 10))
     window = VoiceWindow()
     window.show()
+
+    reveal_timer = None
+    reveal_event = None
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        reveal_event = kernel32.CreateEventW(None, False, False, _reveal_event_name())
+        if not reveal_event:
+            raise OSError("CreateEventW failed")
+        reveal_timer = QTimer()
+        reveal_timer.setInterval(300)
+
+        def _check_reveal():
+            try:
+                if kernel32.WaitForSingleObject(reveal_event, 0) == 0:
+                    _client_log("reveal_from_tray", pid=os.getpid())
+                    window.showNormal()
+                    window.show()
+                    window.raise_()
+                    window.activateWindow()
+                    try:
+                        ctypes.windll.user32.SetForegroundWindow(int(window.winId()))
+                    except Exception:  # noqa: BLE001
+                        pass
+            except Exception:  # noqa: BLE001
+                pass
+        reveal_timer.timeout.connect(_check_reveal)
+        reveal_timer.start()
+    except Exception:  # noqa: BLE001
+        reveal_timer = None
+        reveal_event = None
     try:
         return app.exec()
     finally:
