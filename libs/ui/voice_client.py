@@ -572,6 +572,8 @@ class VoiceWindow(QWidget):
         self._opt_base = ""
         self._auto_note = False
         self._global_prompt_dirty = False
+        self._maximized = False
+        self._pre_max_geometry = None
         self.task_optimizer_enabled = bool((self.settings.get("task_optimizer") or {}).get("enabled", True))
         self._last_sent = None
         self._pending_send = False
@@ -694,6 +696,8 @@ class VoiceWindow(QWidget):
 
     def _relayout(self) -> None:
         """Fit height to content (no blank gaps). Respect a manual resize until the next open/toggle/restore."""
+        if getattr(self, "_maximized", False):
+            return  # 最大化时铺满屏幕，不做自适应 resize
         layout = self.layout()
         if layout is not None:
             layout.activate()
@@ -705,9 +709,8 @@ class VoiceWindow(QWidget):
         result_visible = self.result_card.isVisible()
         screen = self.screen() or QApplication.primaryScreen()
         area = screen.availableGeometry() if screen is not None else None
-        # 上限放到整屏高度；有结果时主动撑到屏幕 90%，内容区用 Expanding 填充，不留空白
+        # 自适应模式：上限为整屏高度，不再主动撑到 90%；铺满全屏交给最大化按钮
         max_height = max(400, int(area.height())) if area is not None else 1_000_000
-        target_90 = int(area.height() * 0.90) if area is not None else 660
         # 最小高度取「布局真实下限」与基准值的较大者：选项/结果区展开时不会被拖到挤成一团
         layout_min = 0
         if layout is not None:
@@ -719,7 +722,7 @@ class VoiceWindow(QWidget):
         min_height = min(max_height, max(base_min, layout_min + 12))
         width = max(452, self.width() if self.isVisible() else 452)
         content_height = max(min_height, int(self.sizeHint().height()))
-        hint_height = min(max_height, max(content_height, target_90) if result_visible else content_height)
+        hint_height = min(max_height, content_height)
         self._auto_resize = True
         try:
             self.setMinimumWidth(440)
@@ -757,6 +760,41 @@ class VoiceWindow(QWidget):
         self.top_var = bool(checked)
         self.set_always_on_top(self.top_var)
         self._remember_window()
+
+    def fit_window(self) -> None:
+        """按当前内容自动调整窗口大小（退出最大化，回到自适应尺寸）。"""
+        self._maximized = False
+        if self.max_btn is not None:
+            self.max_btn.setText("□")
+            self.max_btn.setToolTip("最大化（铺满整个屏幕）；再次点击还原")
+        self._user_sized = False
+        self._relayout()
+
+    def toggle_maximize(self) -> None:
+        """铺满整个可用屏幕；再次点击还原到自适应大小。"""
+        screen = self.screen() or QApplication.primaryScreen()
+        area = screen.availableGeometry() if screen is not None else None
+        if getattr(self, "_maximized", False):
+            self._maximized = False
+            self.max_btn.setText("□")
+            self.max_btn.setToolTip("最大化（铺满整个屏幕）；再次点击还原")
+            self._user_sized = False
+            self._relayout()
+            return
+        self._maximized = True
+        self._pre_max_geometry = self.geometry()
+        self.max_btn.setText("❐")
+        self.max_btn.setToolTip("还原窗口")
+        self._auto_resize = True
+        try:
+            if area is not None:
+                self.setMinimumHeight(0)
+                self.move(area.left(), area.top())
+                self.resize(area.width(), area.height())
+            else:
+                self.showMaximized()
+        finally:
+            self._auto_resize = False
 
     def set_always_on_top(self, flag: bool) -> None:
         self.top_var = flag
@@ -815,6 +853,23 @@ class VoiceWindow(QWidget):
             "QPushButton:checked { color:#93C5FD; border-color:#3B82F6; background:rgba(59,130,246,0.16); }")
         self.pin_btn.toggled.connect(self._toggle_pin)
         head.addWidget(self.pin_btn)
+        self.fit_btn = QPushButton("自适应")
+        self.fit_btn.setFixedSize(52, 24)
+        self.fit_btn.setCursor(Qt.PointingHandCursor)
+        self.fit_btn.setToolTip("按内容自动调整窗口大小")
+        self.fit_btn.setStyleSheet("QPushButton { color:" + MUTED + "; background:transparent; border:1px solid rgba(255,255,255,0.14);"
+                                   " border-radius: 7px; font-size: 11px; }"
+                                   "QPushButton:hover { color:#93C5FD; border-color:#3B82F6; }")
+        self.fit_btn.clicked.connect(self.fit_window)
+        head.addWidget(self.fit_btn)
+        self.max_btn = QPushButton("□")
+        self.max_btn.setFixedSize(24, 24)
+        self.max_btn.setCursor(Qt.PointingHandCursor)
+        self.max_btn.setToolTip("最大化（铺满整个屏幕）；再次点击还原")
+        self.max_btn.setStyleSheet("QPushButton { color:" + MUTED + "; background:transparent; border:none; font-size:15px; }"
+                                   "QPushButton:hover { color:#93C5FD; }")
+        self.max_btn.clicked.connect(self.toggle_maximize)
+        head.addWidget(self.max_btn)
         self.min_btn = QPushButton("—")
         self.min_btn.setFixedSize(24, 24)
         self.min_btn.setCursor(Qt.PointingHandCursor)
@@ -1564,7 +1619,8 @@ class VoiceWindow(QWidget):
             if not self.isVisible():
                 self.restore_from_ball()
             else:
-                self.showNormal()
+                if not self._maximized:
+                    self.showNormal()
                 self.show()
                 self.raise_()
                 self.activateWindow()
