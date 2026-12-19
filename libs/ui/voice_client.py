@@ -1047,6 +1047,16 @@ class VoiceWindow(QWidget):
 
         self.send_row = QHBoxLayout()
         self.send_row.addStretch(1)
+        self.load_last_btn = QPushButton("加载上一次")
+        self.load_last_btn.setFixedSize(96, 36)
+        self.load_last_btn.setCursor(Qt.PointingHandCursor)
+        self.load_last_btn.setToolTip("从本地草稿恢复上一次的原话/整理/优化预览（不会自动发送）")
+        self.load_last_btn.setStyleSheet(
+            "QPushButton { color:#BFDBFE; background:rgba(59,130,246,0.10); border:1px solid #3B82F6;"
+            " border-radius:10px; font-size:12px; font-weight:600; }"
+            "QPushButton:hover { background:rgba(59,130,246,0.22); color:#EFF6FF; }")
+        self.load_last_btn.clicked.connect(lambda: self._restore_draft(ask=True))
+        self.send_row.addWidget(self.load_last_btn)
         self.send_btn = QPushButton("发送整理")
         self.send_btn.setFixedSize(180, 36)
         self.send_btn.setCursor(Qt.PointingHandCursor)
@@ -1353,32 +1363,37 @@ class VoiceWindow(QWidget):
         plans = self.settings.get("session_plans") or {}
         self.prompt_edit.setPlainText(prompts.get(sid, self.settings.get("global_prompt") or ""))
 
-    def _restore_draft(self) -> None:
+    def _restore_draft(self, ask: bool = True) -> None:
         """Offer to restore the last draft after a restart/crash (no auto-send)."""
         draft = load_draft()
+        self._apply_draft(draft, ask=ask)
+
+    def _apply_draft(self, draft: dict | None, ask: bool = True) -> None:
         if not isinstance(draft, dict) or not draft:
+            self._flash("没有可加载的上一次语音草稿", True)
             return
         original = str(draft.get("original") or "")
         cleaned = str(draft.get("cleaned") or "")
         prompt = str(draft.get("optimized_prompt") or "")
         if not (original.strip() or cleaned.strip() or prompt.strip()):
+            self._flash("本地草稿为空", True)
             return
-        title = str(draft.get("session_title") or draft.get("session_id") or "未知会话")
-        saved_at = str(draft.get("saved_at") or "未知时间")
-        try:
-            answer = QMessageBox.question(
-                self, "恢复上次语音草稿",
-                "检测到上次未完成的语音草稿（保存于 {}）。\n\n"
-                "目标会话：{}\n原话 {} 字 / 整理 {} 字 / 优化提示词 {} 字。\n\n"
-                "是否恢复？（不会自动发送）".format(
-                    saved_at, title[:48], len(original), len(cleaned), len(prompt)),
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes)
-        except Exception:  # noqa: BLE001
-            answer = QMessageBox.StandardButton.No
-        if answer != QMessageBox.StandardButton.Yes:
-            clear_draft()
-            return
+        if ask:
+            title = str(draft.get("session_title") or draft.get("session_id") or "未知会话")
+            saved_at = str(draft.get("saved_at") or "未知时间")
+            try:
+                answer = QMessageBox.question(
+                    self, "加载上一次语音草稿",
+                    ("检测到上次保存的语音草稿（保存于 {}）。\n\n"
+                     "目标会话：{}\n原话 {} 字 / 整理 {} 字 / 优化提示词 {} 字。\n\n"
+                     "是否加载？（不会自动发送）").format(
+                        saved_at, title[:48], len(original), len(cleaned), len(prompt)),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes)
+            except Exception:  # noqa: BLE001
+                answer = QMessageBox.StandardButton.No
+            if answer != QMessageBox.StandardButton.Yes:
+                return
         self._draft_restored = {
             "session_id": str(draft.get("session_id") or ""),
             "workspace": str(draft.get("workspace") or ""),
@@ -1406,7 +1421,8 @@ class VoiceWindow(QWidget):
                 self.result_card.layout().addWidget(self.optimized_prompt_view)
             self.optimized_prompt_view.setPlainText(prompt)
         self.result_card.setVisible(True)
-        self._flash("已恢复上次草稿（{}），请核对后再发送".format(saved_at))
+        self._update_action_buttons()
+        self._flash("已加载上一次草稿（{}），请核对后再发送".format(str(draft.get("saved_at") or "未知时间")))
         self._relayout()
 
     def _save_draft(self) -> None:
