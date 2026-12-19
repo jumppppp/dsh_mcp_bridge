@@ -654,6 +654,7 @@ class VoiceWindow(QWidget):
                 self.diff_view.setHtml(build_diff_html(original, optimized))
         except Exception:  # noqa: BLE001
             pass
+        self._update_action_buttons()
 
     def _toggle_pin(self, checked: bool) -> None:
         self.top_var = bool(checked)
@@ -911,6 +912,17 @@ class VoiceWindow(QWidget):
             "QPushButton:hover { color:#FCA5A5; border-color:#EF4444; background:rgba(239,68,68,0.10); }")
         self.clear_btn.clicked.connect(self.clear_results)
         foot.addWidget(self.clear_btn)
+        self.reopt_btn = QPushButton("重新整理")
+        self.reopt_btn.setFixedSize(84, 34)
+        self.reopt_btn.setCursor(Qt.PointingHandCursor)
+        self.reopt_btn.setToolTip("把当前全部原话重新交给规则+小模型整理，替换下方整理结果（不会修改原话）")
+        self.reopt_btn.setStyleSheet(
+            "QPushButton { color:#BFDBFE; background:rgba(59,130,246,0.12); border:1px solid #3B82F6;"
+            " border-radius:9px; font-size:12px; }"
+            "QPushButton:hover { background:rgba(59,130,246,0.24); color:#EFF6FF; }"
+            "QPushButton:disabled { color:#64748B; border-color:#334155; background:transparent; }")
+        self.reopt_btn.clicked.connect(self.reoptimize_all)
+        foot.addWidget(self.reopt_btn)
         self.send_btn = QPushButton("发送")
         self.send_btn.setFixedSize(96, 34)
         self.send_btn.setCursor(Qt.PointingHandCursor)
@@ -931,6 +943,7 @@ class VoiceWindow(QWidget):
         self.setMinimumSize(440, 320)
         self.resize(452, 500)
         self.send_btn.setEnabled(False)
+        self.reopt_btn.setEnabled(False)
 
     def _global_css(self) -> str:
         return """
@@ -1207,8 +1220,17 @@ class VoiceWindow(QWidget):
         self._relayout()
         self._sync_ball()
 
+    def _update_action_buttons(self) -> None:
+        if not hasattr(self, "reopt_btn"):
+            return
+        busy = bool(getattr(self, "recording", False)) or self.mic.mode == "busy"
+        self.reopt_btn.setEnabled(bool(self.original_edit.toPlainText().strip()) and not busy)
+        self.send_btn.setEnabled(bool(self.original_edit.toPlainText().strip()
+                                      or self.optimized_edit.toPlainText().strip()) and not busy)
+
     # -- floating ball (minimize) ----------------------------------------
     def _sync_ball(self) -> None:
+        self._update_action_buttons()
         if not hasattr(self, "ball"):
             return
         if getattr(self, "recording", False):
@@ -1342,6 +1364,9 @@ class VoiceWindow(QWidget):
             elif self._busy_stage == "optimize":
                 self.state_label.setText("整理中…")
                 self._flash("已用 {}s（小模型较慢时可关闭“小模型纠错”）".format(elapsed))
+            elif self._busy_stage == "reoptimize":
+                self.state_label.setText("重新整理中…")
+                self._flash("全部原话 {} 字 · 已用 {}s".format(getattr(self, "_reopt_chars", 0), elapsed))
 
     def _flash(self, text: str, error: bool = False) -> None:
         self.hint_label.setText(text)
@@ -1385,6 +1410,16 @@ class VoiceWindow(QWidget):
             self._on_transcribed(payload)
         elif kind == "optimized":
             self._on_optimized(payload or {})
+        elif kind == "reoptimized":
+            self._on_reoptimized(payload or {})
+        elif kind == "reoptimize_error":
+            self._busy_stage = ""
+            self._busy_start = 0.0
+            self.progress.setVisible(False)
+            self.mic.set_mode("idle")
+            self._flash("重新整理失败：" + str(payload)[:160], True)
+            self.state_label.setText("重新整理失败")
+            self._sync_ball()
         elif kind == "error":
             self._busy_stage = ""
             self._busy_start = 0.0
@@ -1608,6 +1643,75 @@ class VoiceWindow(QWidget):
         self.send_btn.setEnabled(True)
         if not self.isVisible():
             # Keep the mini bar visible after finishing; never auto-restore (looked like a flash-quit).
+            self.ball.set_state("done")
+
+    def reoptimize_all(self) -> None:
+        """Re-run cleanup on the WHOLE current 原话 and replace 整理 (does not touch 原话)."""
+        if self.recording or self.mic.mode == "busy":
+            self._flash("正在录音/处理中，请稍后再重新整理")
+            return
+        original = self.original_edit.toPlainText().strip()
+        if not original:
+            self._flash("没有原话可重新整理", True)
+            return
+        self._save_session_texts()
+        sid = str((self.current_session or {}).get("session_id") or "")
+        cwd = str((self.current_session or {}).get("cwd") or "")
+        use_llm = bool(self.llm_check.isChecked())
+        self._reopt_chars = len(original)
+        self._optimize_start = time.time()
+        self._busy_start = time.time()
+        self._busy_stage = "reoptimize"
+        self.progress.setVisible(True)
+        self.mic.set_mode("busy")
+        self.state_label.setText("重新整理中…")
+        self._flash("正在重新整理全部原话（{} 字）…".format(len(original)))
+        self._sync_ball()
+        _client_log("reoptimize_client", started=True, chars=len(original), use_llm=use_llm)
+
+        def work():
+            try:
+                result = api("/api/voice/optimize", "POST", {
+                    "text": original, "session_id": sid, "cwd": cwd, "use_llm": use_llm,
+                }, timeout=150)
+                self._events.emit("reoptimized", {"original": original, "result": result})
+            except Exception as error:  # noqa: BLE001
+                self._events.emit("reoptimize_error", str(error)[:160])
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_reoptimized(self, payload: dict) -> None:
+        result = payload.get("result") or {}
+        original = str(payload.get("original") or self.original_edit.toPlainText()).strip()
+        new_optimized = str(result.get("optimized") or result.get("cleaned") or "").strip()
+        self._busy_stage = ""
+        self._busy_start = 0.0
+        self.progress.setVisible(False)
+        current_original = self.original_edit.toPlainText().strip()
+        self._orig_base = current_original
+        self._opt_base = new_optimized
+        self.optimized_edit.setPlainText(new_optimized)
+        self.result_card.setVisible(True)
+        self._update_diff()
+        notes = []
+        if result.get("llm_used"):
+            notes.append("小模型重新整理 · " + str(result.get("llm_model") or "ollama"))
+        elif result.get("llm_error"):
+            notes.append("已用规则版重新整理（小模型未生效：" + str(result.get("llm_error"))[:46] + "）")
+        else:
+            notes.append("规则重新整理")
+        if result.get("corrections"):
+            notes.append("词表修正 {} 处".format(len(result["corrections"])))
+        self.meta_label.setText(" · ".join(notes))
+        self.state_label.setText("已重新整理全部原话")
+        self.mic.set_mode("idle")
+        self._sync_ball()
+        self._update_action_buttons()
+        self._relayout()
+        _client_log("reoptimize_client", started=False, ok=True, chars=len(original),
+                    optimized_chars=len(new_optimized), llm_used=bool(result.get("llm_used")),
+                    llm_error=str(result.get("llm_error") or "")[:160],
+                    seconds=round(time.time() - getattr(self, "_optimize_start", time.time()), 2))
+        if not self.isVisible() and hasattr(self, "ball"):
             self.ball.set_state("done")
 
     def _set_results(self, original: str, optimized: str) -> None:

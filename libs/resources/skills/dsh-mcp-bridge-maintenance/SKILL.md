@@ -155,3 +155,13 @@ python -B tests/live_v2_acceptance.py --transport http
 
 - 工作区颜色保存在 `voice-settings.json.workspace_colors`（cwd → 调色板颜色）；首次见到某工作区按排序选一个未占用的颜色并写回，之后启动/新增工作区不会改变已有工作区的颜色；调色板用完才循环复用。
 - 关联：`_on_sessions` 负责分配并 `_save_settings()`；`_save_settings` 合并保存保留本地 `workspace_colors`；`DEFAULT_SETTINGS` 增加空映射。
+
+
+### 重新整理按钮（2.0.8 维护）
+
+- `voice_client.py`：`reopt_btn`（置于 `clear_btn` 左侧，蓝底次要按钮）；`reoptimize_all()` 取 `original_edit` 全文 → `POST /api/voice/optimize`（`use_llm` 取 `llm_check`）→ 通过事件 `reoptimized`/`reoptimize_error` 返回；期间 `_busy_stage="reoptimize"`、`_reopt_chars`、`mic busy`、进度条与 `_tick` “重新整理中…全部原话 N 字 · 已用 Xs”。
+- `_on_reoptimized()`：`_orig_base=current_original`、`_opt_base=new_optimized`，只替换 `optimized_edit`，不改原话；meta 标注“小模型重新整理/规则重新整理/词表修正”；`_update_diff()` 刷新差异；`_update_action_buttons()` 控制按钮。
+- `_update_action_buttons()`：录音或 mic busy 时禁用 重新整理/发送；原话为空禁用重新整理；在 `_update_diff()`（编辑文本）、`_sync_ball()`（状态切换）调用。
+- 日志：`reoptimize_client`（started、chars、use_llm；完成 ok、optimized_chars、llm_used、llm_error、seconds）；服务端 optimize/llm_attempt 照常记录。
+- 实测：两段累计原话 `第一段
+第二段` 重新整理，payload 为完整原话，原话不变，整理被整体替换；按钮顺序为 重新整理 / 清空 / 发送。
