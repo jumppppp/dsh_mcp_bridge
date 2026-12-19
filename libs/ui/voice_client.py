@@ -18,6 +18,7 @@ import json
 import math
 import os
 import queue
+import signal
 import sys
 import threading
 import time
@@ -176,12 +177,66 @@ class Recorder:
         self._flush()
 
 
+class ColorComboBox(QComboBox):
+    """Combo whose popup never exceeds ~70% of the screen height, with comfortable rows."""
+
+    ROW_HEIGHT = 36
+
+    def showPopup(self) -> None:
+        screen = self.screen() or QApplication.primaryScreen()
+        limit_height = None
+        try:
+            if screen is not None and self.count() > 0:
+                available = screen.availableGeometry().height()
+                limit = max(6, int(available * 0.70 / self.ROW_HEIGHT))
+                self.setMaxVisibleItems(min(limit, max(1, self.count())))
+                limit_height = max(180, int(available * 0.70))
+        except Exception:  # noqa: BLE001
+            pass
+        super().showPopup()
+        if limit_height is None:
+            return
+        try:
+            # Windows/Fusion may size the popup to the screen instead of honoring
+            # maxVisibleItems; clamp the real container and re-anchor it on screen.
+            container = self.view().window()
+            area = screen.availableGeometry()
+            height = min(container.height(), limit_height)
+            if container.height() > limit_height:
+                container.setMaximumHeight(limit_height)
+                container.resize(container.width(), height)
+            geo = container.geometry()
+            top = min(geo.y(), area.bottom() - height + 1)
+            top = max(area.top(), top)
+            if top != geo.y():
+                container.move(geo.x(), top)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class WorkspaceItemDelegate(QStyledItemDelegate):
-    """Paint combo popup items with their own workspace color, ignoring cascaded combo QSS."""
+    """Workspace rows: colored text; current/selected row = pale yellow background, normal text."""
+
+    def sizeHint(self, option, index) -> QSize:
+        size = super().sizeHint(option, index)
+        return QSize(max(size.width(), 160), max(size.height(), 36))
 
     def paint(self, painter, option, index) -> None:
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
+        if opt.state & QStyle.StateFlag.State_Selected:
+            painter.save()
+            # subtle pale-yellow tint over the dark list; text stays normal
+            painter.fillRect(option.rect, QColor(253, 230, 138, 58))
+            painter.setFont(opt.font)
+            painter.setPen(QColor("#E7EDF6"))
+            text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+            rect = option.rect.adjusted(10, 0, -8, 0)
+            metrics = painter.fontMetrics()
+            painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                             metrics.elidedText(text, Qt.TextElideMode.ElideRight, rect.width()))
+            painter.restore()
+            return
         color = index.data(Qt.ItemDataRole.ForegroundRole)
         if isinstance(color, QColor) and color.isValid():
             if opt.state & QStyle.StateFlag.State_Selected:
@@ -329,6 +384,14 @@ class FloatingBall(QPushButton):
         self._press_global = None
         self._press_pos = None
         self._dragging = False
+        self._suppress_release = False
+        self._click_timer = QTimer(self)
+        self._click_timer.setSingleShot(True)
+        try:
+            self._click_timer.setInterval(int(QApplication.doubleClickInterval()))
+        except Exception:  # noqa: BLE001
+            self._click_timer.setInterval(400)
+        self._click_timer.timeout.connect(self._emit_click)
         self.setFixedSize(66, 66)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -385,6 +448,9 @@ class FloatingBall(QPushButton):
             self.bars.hide()
             self.setIcon(_icon("stop"))
 
+    def _emit_click(self) -> None:
+        self.owner._ball_activated()
+
     def reset_levels(self) -> None:
         self.bars.reset()
         if self.state == "recording":
@@ -409,6 +475,8 @@ class FloatingBall(QPushButton):
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            self._click_timer.stop()
+            self._suppress_release = False
             self._press_global = event.globalPosition().toPoint()
             self._press_pos = self.frameGeometry().topLeft()
             self._dragging = False
@@ -436,14 +504,20 @@ class FloatingBall(QPushButton):
             self.setCursor(Qt.CursorShape.OpenHandCursor)
             if was_drag:
                 self.owner._ball_moved()
+            elif getattr(self, "_suppress_release", False):
+                self._suppress_release = False
             else:
-                self.owner._ball_activated()
+                # Wait for doubleClickInterval: a double-click restores the window
+                # and must NOT start/stop recording by accident.
+                self._click_timer.start()
             event.accept()
             return
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            self._click_timer.stop()
+            self._suppress_release = True
             self._press_global = None
             self._dragging = False
             self.owner.restore_from_ball()
@@ -596,19 +670,11 @@ class VoiceWindow(QWidget):
                 self.move(140, 140)
         else:
             self.move(140, 140)
-        saved_size = str(win.get("size") or "")
-        if saved_size:
-            try:
-                sw, sh = saved_size.lower().split("x")
-                self.resize(max(400, int(sw)), max(320, int(sh)))
-                self._user_sized = True
-                self._last_auto_size = QSize(self.width(), self.height())
-            except Exception:  # noqa: BLE001
-                pass
+        self._user_sized = False
         self._relayout()
 
     def _relayout(self) -> None:
-        """Auto-fit to content until the user resizes the window; collapsing options must not leave blank space."""
+        """Fit height to content (no blank gaps). Respect a manual resize until the next open/toggle/restore."""
         layout = self.layout()
         if layout is not None:
             layout.activate()
@@ -618,22 +684,18 @@ class VoiceWindow(QWidget):
             pass
         self.updateGeometry()
         result_visible = self.result_card.isVisible()
-        self.setMinimumWidth(440)
-        self.setMinimumHeight(560 if result_visible else 320)
-        if result_visible and self.height() < 560:
-            self._auto_resize = True
-            self.resize(max(self.width(), 440), 560)
-            self._last_auto_size = QSize(self.width(), self.height())
-            self._auto_resize = False
-        if getattr(self, "_user_sized", False):
-            return
-        hint = self.sizeHint()
+        min_height = 560 if result_visible else 320
         width = max(452, self.width() if self.isVisible() else 452)
-        height = max(320 if not result_visible else 560, int(hint.height()))
+        hint_height = max(min_height, int(self.sizeHint().height()))
         self._auto_resize = True
-        self.resize(width, height)
-        self._last_auto_size = QSize(width, height)
-        self._auto_resize = False
+        try:
+            self.setMinimumWidth(440)
+            self.setMinimumHeight(min_height)
+            if not getattr(self, "_user_sized", False) or self.height() < min_height:
+                self.resize(width, hint_height)
+                self._last_auto_size = QSize(width, hint_height)
+        finally:
+            self._auto_resize = False
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -729,11 +791,11 @@ class VoiceWindow(QWidget):
         # target row
         row = QHBoxLayout()
         row.setSpacing(6)
-        self.ws_box = QComboBox()
+        self.ws_box = ColorComboBox()
         self.ws_box.setMinimumWidth(108)
         self.ws_box.setMaximumWidth(140)
         self.ws_box.currentIndexChanged.connect(self._fill_sessions)
-        self.session_box = QComboBox()
+        self.session_box = ColorComboBox()
         self.session_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.session_box.currentIndexChanged.connect(self._on_session_change)
         self._color_delegate = WorkspaceItemDelegate(self)
@@ -911,7 +973,6 @@ class VoiceWindow(QWidget):
             " font-size:12px; }"
             "QPushButton:hover { color:#FCA5A5; border-color:#EF4444; background:rgba(239,68,68,0.10); }")
         self.clear_btn.clicked.connect(self.clear_results)
-        foot.addWidget(self.clear_btn)
         self.reopt_btn = QPushButton("重新整理")
         self.reopt_btn.setFixedSize(84, 34)
         self.reopt_btn.setCursor(Qt.PointingHandCursor)
@@ -923,6 +984,7 @@ class VoiceWindow(QWidget):
             "QPushButton:disabled { color:#64748B; border-color:#334155; background:transparent; }")
         self.reopt_btn.clicked.connect(self.reoptimize_all)
         foot.addWidget(self.reopt_btn)
+        foot.addWidget(self.clear_btn)
         self.send_btn = QPushButton("发送")
         self.send_btn.setFixedSize(96, 34)
         self.send_btn.setCursor(Qt.PointingHandCursor)
@@ -958,7 +1020,7 @@ class VoiceWindow(QWidget):
         QComboBox::drop-down { border: none; width: 20px; }
         QComboBox QAbstractItemView {
             background: #0F1622; color: #E7EDF6; border: 1px solid #243043;
-            selection-background-color: #2563EB; outline: none;
+            selection-background-color: rgba(253, 230, 138, 56); outline: none; font-size: 13px;
         }
         QPlainTextEdit { padding: 5px 7px; }
         QScrollBar:vertical { background: transparent; width: 8px; }
@@ -1037,11 +1099,13 @@ class VoiceWindow(QWidget):
             win["size"] = "{}x{}".format(self.width(), self.height())
         if hasattr(self, "ball") and getattr(self, "_ball_moved_by_user", False):
             win["ball_pos"] = "+{}+{}".format(self.ball.x(), self.ball.y())
+        win.pop("size", None)
         self._save_settings()
 
     def _toggle_options(self, checked: bool) -> None:
         self.options_panel.setVisible(checked)
         self.more_btn.setText("附加提示词 ▴" if checked else "附加提示词 ▾")
+        self._user_sized = False
         self._relayout()
         self._remember_window()
 
@@ -1162,9 +1226,6 @@ class VoiceWindow(QWidget):
 
     def _fill_sessions(self, *_args) -> None:
         ws = self.ws_box.currentData() or ""
-        ws_color = self.ws_box.itemData(self.ws_box.currentIndex(), Qt.ItemDataRole.ForegroundRole)
-        if isinstance(ws_color, QColor) and ws_color.isValid():
-            self.ws_box.setStyleSheet("QComboBox { color: %s; }" % ws_color.name())
         rows = [s for s in self.sessions if not ws or str(s.get("cwd") or "") == ws]
         rows.sort(key=self._session_ts, reverse=True)
         self._session_rows = rows
@@ -1194,8 +1255,7 @@ class VoiceWindow(QWidget):
             self.current_session = None
             return
         self.current_session = rows[idx]
-        color = self._ws_colors.get(str(self.current_session.get("cwd") or ""), "#E7EDF6")
-        self.session_box.setStyleSheet("QComboBox { color: %s; }" % color)
+        self.session_box.setStyleSheet("")
         sid = str(self.current_session.get("session_id") or "")
         prompts = self.settings.get("session_prompts") or {}
         goals = self.settings.get("session_goals") or {}
@@ -1227,6 +1287,7 @@ class VoiceWindow(QWidget):
         self.progress.setVisible(False)
         self.state_label.setText("已清空，点击麦克风开始说话")
         self._flash("已清空原话与整理；下次录音从空白开始")
+        self._user_sized = False
         self._relayout()
         self._sync_ball()
 
@@ -1276,6 +1337,7 @@ class VoiceWindow(QWidget):
         self.show()
         self.raise_()
         self.activateWindow()
+        self._user_sized = False
         self._relayout()
 
     def _ball_activated(self) -> None:
@@ -1359,12 +1421,17 @@ class VoiceWindow(QWidget):
                 self._auto_note = True
                 self.stop_recording()
                 return
-            if now - self._started_at > 3 and now - self._last_loud > 3:
-                tail = "（{} 秒后自动停止）".format(int(self.idle_stop_seconds)) if self.idle_stop_enabled else "（不会自动停止）"
-                self._flash("未检测到声音，请检查麦克风设备" + tail, True)
-            elif now - self._last_loud < 1.0:
-                tail = "停顿 {} 秒自动停止".format(int(self.idle_stop_seconds)) if self.idle_stop_enabled else "需手动停止"
-                self._flash("正在接收声音 · 已捕获 {} 段 · {}".format(self._seg_total, tail))
+            if self.idle_stop_enabled:
+                remaining = max(0, int(math.ceil(self.idle_stop_seconds - (now - self._last_loud))))
+                if now - self._last_loud > 3:
+                    self._flash("未检测到声音 · {} 秒后自动停止 · 请检查麦克风".format(remaining), True)
+                else:
+                    self._flash("正在接收声音 · 已捕获 {} 段 · 静音倒计时 {} 秒".format(self._seg_total, remaining))
+            else:
+                if now - self._last_loud > 3:
+                    self._flash("未检测到声音，请检查麦克风设备（不会自动停止）", True)
+                elif now - self._last_loud < 1.0:
+                    self._flash("正在接收声音 · 已捕获 {} 段 · 需手动停止".format(self._seg_total))
         elif self.mic.mode == "busy" and self._busy_start:
             elapsed = int(now - self._busy_start)
             if self._busy_stage == "transcribe":
@@ -1779,6 +1846,20 @@ def _pid_path():
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        from .tray_app import _pid_alive as _voice_pid_alive, _pid_has_visible_window, _read_pid as _voice_read_pid
+        existing = _voice_read_pid("voice.pid")
+        if existing and existing != os.getpid() and _voice_pid_alive(existing):
+            if _pid_has_visible_window(existing):
+                _client_log("duplicate_instance", existing=existing)
+                return 0
+            try:
+                os.kill(existing, signal.SIGTERM)
+                time.sleep(0.3)
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        pass
     try:
         import faulthandler
         from ..core.platform import locations

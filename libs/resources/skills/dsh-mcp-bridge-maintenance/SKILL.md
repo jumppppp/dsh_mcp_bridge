@@ -172,3 +172,15 @@ python -B tests/live_v2_acceptance.py --transport http
 - `tray_app.py`：`MenuItem("语音输入…", voice_input, default=True)`；`打开控制面板` 去掉 default。新增 `_pid_has_visible_window(pid)`（ctypes EnumWindows + IsWindowVisible + GetWindowThreadProcessId）；`ensure_voice()` 在 pid 存活但无可见窗口时 SIGTERM + 清理 pid + 重启。
 - `voice_client.py`：`closeEvent` 设置 `WA_QuitOnClose=True` 后 `super()`，再 `QTimer.singleShot(0, app.quit)`；`main()` 设 `app.setQuitOnLastWindowClosed(True)`；`_save_settings` GET/PUT timeout=2.0；日志 `close`。
 - 根因：VoiceWindow / FloatingBall 使用 `Qt.Tool`，`WA_QuitOnClose` 默认 false，Qt 关闭 Tool 窗口不会退出事件循环；面板不可达时同步 GET/PUT 还会阻塞 30s。两者叠加造成“窗口已关但 voice.pid 还活着 → 托盘提示已在运行却看不到窗口”。用 `QTimer.singleShot(500, w.close)` + `app.exec()` 实测 0.51s 返回、rc=0；ghost pid 14000 检测 `has_visible_window=False`。
+
+
+### 2.0.10 维护要点
+
+- `_relayout` 重写：始终先 `setMinimumWidth(440)`、`setMinimumHeight(320/560)`（`_auto_resize` 包裹），未手动 resize 时按 `sizeHint().height()` 调整；`_apply_settings` 不再读取 `window.size`，`_remember_window` 移除 `size`；`_toggle_options`/`clear_results`/`restore_from_ball` 均把 `_user_sized=False` 后再 `_relayout`。
+- 托盘按钮顺序：`reopt_btn` 先 add，再 `clear_btn`。
+- 悬浮球点击：`mouseReleaseEvent` 不直接调用 `_ball_activated`，而是启动 `_click_timer`（间隔 `QApplication.doubleClickInterval()`，默认 500ms）；`mousePressEvent` 停止计时器并重置 `_suppress_release`；`mouseDoubleClickEvent` 停止计时器、置 `_suppress_release=True` 并只 `restore_from_ball()`；`_emit_click` 才调用 owner。实测 QTest 双击 `calls=[]`（未录音）、单击 500ms 后 `calls=['start']`。
+- 托盘 `voice_input` 记录 `state["last_voice"]`，1.2s 内重复调用直接 return；`voice_client.main()` 先检查 `voice.pid`：若旧进程有可见窗口直接退出（单实例），无可见窗口则 SIGTERM 旧进程再启动。
+- `ColorComboBox.showPopup()`：`maxVisibleItems = min(limit, count)`，`limit = int(available.height()*0.70/36)`；由于 Windows/Fusion 会把弹窗拉到屏幕高度，super 之后取得 `view().window()`，超过 `available*0.70` 时 `setMaximumHeight` + `resize`，并按 available 区域重新 move。实测屏幕可用高 1019 → 弹窗 713（0.70），maxVisibleItems=19。
+- `WorkspaceItemDelegate.sizeHint` 最小高 36；`paint` 选中行 `fillRect(option.rect, QColor(253,230,138,58))` + 文本 `#E7EDF6`（不按工作区着色），其余行使用 item 的 ForegroundRole 着色；`QComboBox` 当前项不再设置彩色 stylesheet。弹窗样式 `selection-background-color: rgba(253,230,138,56); font-size: 13px`。
+- `_tick` 录音分支：`remaining = ceil(idle_stop_seconds - (now-_last_loud))`，每 tick 更新 `未检测到声音 · N 秒后自动停止` 或 `正在接收声音 · 已捕获 N 段 · 静音倒计时 N 秒`；关闭自动停止时提示不会自动停止。
+- 测试脚本（临时）：自适应 426→320→430；手动改 620×900 后 minimize/restore → 620×430；下拉 70%；倒计时 55 秒/60 秒；双击不录音、单击触发。

@@ -302,7 +302,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     _write_pid("tray.pid", os.getpid())
 
-    state = {"value": snapshot(), "icon": None, "op": ""}
+    state = {"value": snapshot(), "icon": None, "op": "", "last_voice": 0.0}
     stop = threading.Event()
 
     def notify(message: str, title: str = "DSH MCP Bridge") -> None:
@@ -327,13 +327,18 @@ def main(argv: list[str] | None = None) -> int:
         webbrowser.open(PANEL + "/")
 
     def voice_input(_icon=None, _item=None) -> None:
+        now = time.time()
+        if now - state.get("last_voice", 0.0) < 1.2:
+            return
+        state["last_voice"] = now
         try:
             if ensure_voice():
                 notify("语音输入窗口已打开")
             else:
                 notify("语音输入窗口已在运行")
         except Exception as error:  # noqa: BLE001
-            notify("打开语音窗口失败：" + str(error)[:100])
+            state["last_voice"] = 0.0
+            notify("打开语音窗口失败：" + str(error)[:160])
 
     def _run_mcp(action: str) -> None:
         if state["op"]:
