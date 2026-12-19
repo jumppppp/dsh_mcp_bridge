@@ -384,6 +384,8 @@ def ollama_correct(text: str, terms: list[str], cfg: dict, timeout: float = 90.0
                  + "\n【只输出整理后的文本】")
     started = time.time()
     last_error = ""
+    last_tps = 0.0
+    last_eval_count = 0
     for attempt in (1, 2):
         attempt_started = time.time()
         user = base_user
@@ -407,6 +409,8 @@ def ollama_correct(text: str, terms: list[str], cfg: dict, timeout: float = 90.0
             eval_count = int(data.get("eval_count") or 0)
             eval_duration = float(data.get("eval_duration") or 0.0)
             tps = round(eval_count / (eval_duration / 1e9), 1) if eval_count and eval_duration > 0 else 0.0
+            last_tps = tps
+            last_eval_count = eval_count
             if not output:
                 last_error = "model returned empty output"
                 voice_log("llm_attempt", model=model, attempt=attempt, seconds=seconds,
@@ -433,7 +437,8 @@ def ollama_correct(text: str, terms: list[str], cfg: dict, timeout: float = 90.0
                       ok=False, error=last_error, input_chars=len(text))
             break
     return {"text": "", "model": model, "error": last_error or "model output rejected",
-            "seconds": round(time.time() - started, 1)}
+            "seconds": round(time.time() - started, 1),
+            "tokens_per_second": last_tps, "eval_count": last_eval_count}
 
 
 def optimize(text: str, cwd: str = "", use_llm: bool = True, settings: dict | None = None) -> dict:
@@ -466,6 +471,10 @@ def optimize(text: str, cwd: str = "", use_llm: bool = True, settings: dict | No
         result["llm_seconds"] = llm.get("seconds", 0)
     else:
         result["llm_error"] = llm.get("error", "")
+        result["llm_attempted_model"] = llm.get("model", "")
+        result["llm_tokens_per_second"] = llm.get("tokens_per_second", 0.0)
+        result["llm_eval_count"] = llm.get("eval_count", 0)
+        result["llm_seconds"] = llm.get("seconds", 0)
     voice_log("optimize", llm=True, llm_used=result["llm_used"], llm_model=result.get("llm_model", ""),
               llm_error=result["llm_error"], input_chars=len(original), cleaned_chars=len(result["cleaned"]),
               optimized_chars=len(result["optimized"]), corrections=len(result["corrections"]),

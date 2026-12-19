@@ -1841,7 +1841,8 @@ def create_app(service: BridgeService | None = None) -> Flask:
         except Exception as error:  # noqa: BLE001
             return _json_error("模型测试失败：" + str(error)[:200], 502)
         return jsonify({
-            "ok": bool(result.get("llm_used")), "model": result.get("llm_model") or model,
+            "ok": bool(result.get("llm_used")),
+            "model": result.get("llm_model") or result.get("llm_attempted_model") or model,
             "seconds": round(time.time() - started, 2),
             "tokens_per_second": result.get("llm_tokens_per_second") or 0,
             "eval_count": result.get("llm_eval_count") or 0,
@@ -3938,7 +3939,7 @@ async function renderVoice(){
   const langOptions = [["auto", "自动"], ["zh", "中文"], ["en", "English"], ["yue", "粤语"], ["ja", "日本語"], ["ko", "한국어"]]
     .map(([v, n]) => `<option value="${v}" ${language === v ? "selected" : ""}>${n}</option>`).join("");
   const currentModel = llm.model || "";
-  const models = (catalog.models || []).slice().sort((a, b) => a.name.localeCompare(b.name));
+  const models = (catalog.models || []).filter(m => !/embed/i.test(m.name)).slice().sort((a, b) => a.name.localeCompare(b.name));
   const gb = n => n ? (n / 1e9).toFixed(1) + " GB" : "";
   let modelOptions = '<option value="">自动选择（按首选列表）</option>' +
     models.map(m => `<option value="${esc(m.name)}" ${m.name === currentModel ? "selected" : ""}>${esc(m.name)}${m.size ? " · " + gb(m.size) : ""}</option>`).join("");
@@ -4043,10 +4044,17 @@ async function renderVoice(){
       const result = await api("/api/voice/llm/test", {method: "POST", body: JSON.stringify({
         model: $("vLlmModel").value.trim(), text: $("vLlmTestText").value.trim(),
       })});
+      let extra = "";
+      if (!result.llm_used) {
+        const match = /coverage\s+([0-9.]+)/.exec(result.llm_error || "");
+        const kept = match ? Math.round(Number(match[1]) * 100) : null;
+        extra = "\n说明：模型输出未通过“保留原意”校验" + (kept !== null ? "（仅保留约 " + kept + "% 的有效内容）" : "") +
+          "，已自动回退规则整理，未采用模型结果。可换模型、缩短测试文本或调整提示词后重试；详情见下方语音日志 llm_attempt。";
+      }
       $("vLlmTestResult").textContent =
         (result.llm_used ? "✅ 通过（采用小模型结果）" : "⚠️ 未采用（回退规则版）") +
         `\n模型：${result.model || "-"} · 耗时：${result.seconds}s · 生成速度：${result.tokens_per_second || 0} tok/s · eval_count：${result.eval_count || 0}` +
-        (result.llm_error ? `\n原因：${result.llm_error}` : "") +
+        (result.llm_error ? `\n原因：${result.llm_error}` : "") + extra +
         `\n\n原文：${result.original || ""}\n整理：${result.optimized || ""}`;
     } catch(error) { if(error.name === "StaleView") return; $("vLlmTestResult").textContent = "测试失败：" + error.message; }
     finally { button.disabled = false; }
