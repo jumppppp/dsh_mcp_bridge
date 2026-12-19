@@ -142,7 +142,7 @@ python -B tests/live_v2_acceptance.py --transport http
 ### 语音窗口 2.0.6 追加（维护要点）
 
 - `LevelBars(parent=None, bars=50)` 改为历史队列（`collections.deque`）：每次 `set_level` 追加一个归一化样本；`paintEvent` 用 `fillRect` 画 N 根柱，最新在右；主窗口 `LevelBars(bars=50)` 约 5 秒；`set_active(False)` 保留历史不重置。
-- `FloatingBall` 重写为 158×56 小条（QFrame#ballcard + mic QLabel pixmap + `LevelBars(bars=16)`，子控件 `WA_TransparentForMouseEvents`，由父 widget 处理点击/拖动/双击/右键）。`set_state`: idle 蓝 / recording 红但图标仍是 mic / busy 灰+hourglass / done 绿+mic；`set_level(rms, active)` 更新 bars；不再存在 `BallButton`。
+- `FloatingBall` 是 66×66 `QPushButton`（圆形 QSS，iconSize 32）：子控件 `LevelBars(bars=7, color_active/idle=(255,255,255,245))` 34×20 居中覆盖，`WA_TransparentForMouseEvents`；`set_state`: idle 蓝+mic / recording 红+**stop 图标** / busy 灰+hourglass / done 绿+mic；`set_level(rms, active)` 仅在 recording 且 `rms>=SPEECH_RMS(320)` 时隐藏 icon 并显示白色波形 bars，低于阈值恢复 stop 图标；`reset_levels()` 同步重置显示；按钮自身处理拖动/单击/双击/右键（`contextMenuEvent`）。
 - `_on_event("level")` 同时更新主窗口与 `ball.set_level`。
 - 隐藏时完成结果：`_on_optimized` 不再 `restore_from_ball()`；若隐藏则 `ball.set_state("done")`；`_sync_ball` 在 hidden+done+idle 时保持 done 不被覆盖。空结果/错误也不再自动展开。
 - 最小化位置：`minimize_to_ball()` 按 `self.x()+self.width()-bw-8, self.y()+12` 并用 `screen().availableGeometry()` 裁剪；不再读取可能为 `+0+0` 的旧 `ball_pos`；只有用户拖动小条（`_ball_moved` 设 `_ball_moved_by_user=True`）时才写 `window.ball_pos`。

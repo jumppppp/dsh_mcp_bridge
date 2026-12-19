@@ -262,11 +262,13 @@ class MicButton(QPushButton):
 class LevelBars(QWidget):
     """Scrolling level history (default 50 samples = ~5 s at 10 Hz) or a compact bar set."""
 
-    def __init__(self, parent=None, bars: int = 50):
+    def __init__(self, parent=None, bars: int = 50, color_active=None, color_idle=None):
         super().__init__(parent)
         self.bars_count = max(4, int(bars))
         self.samples = collections.deque(maxlen=self.bars_count)
         self.active = False
+        self.color_active = color_active or (248, 113, 113, 235)
+        self.color_idle = color_idle or (96, 165, 250, 155)
         self.setMinimumHeight(24)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
@@ -292,7 +294,7 @@ class LevelBars(QWidget):
         step = float(self.width()) / count
         bar_w = max(1.5, step * 0.62)
         start = count - len(self.samples)
-        color = QColor(248, 113, 113, 235) if self.active else QColor(96, 165, 250, 155)
+        color = QColor(*self.color_active) if self.active else QColor(*self.color_idle)
         now = time.time()
         for i in range(count):
             sample_index = i - start
@@ -310,70 +312,81 @@ class LevelBars(QWidget):
         p.end()
 
 
-class FloatingBall(QWidget):
-    """Compact always-on-top mini bar (small box with mic + live level history)."""
+class FloatingBall(QPushButton):
+    """Round always-on-top mic button: stop icon while quiet, animated waveform while speaking."""
+
+    SPEECH_RMS = 320
 
     def __init__(self, owner):
-        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
-                         | Qt.WindowType.WindowStaysOnTopHint
-                         | Qt.WindowType.NoDropShadowWindowHint)
+        super().__init__(None)
         self.owner = owner
         self.state = "idle"
+        self._speaking = False
         self._press_global = None
         self._press_pos = None
         self._dragging = False
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        outer = QHBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        self.card = QFrame()
-        self.card.setObjectName("ballcard")
-        self.card.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        layout = QHBoxLayout(self.card)
-        layout.setContentsMargins(10, 7, 12, 7)
-        layout.setSpacing(8)
-        self.icon_label = QLabel()
-        self.icon_label.setFixedSize(28, 28)
-        self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.icon_label.setStyleSheet("background:transparent; border:none;")
-        self.icon_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.bars = LevelBars(self, bars=16)
-        self.bars.setFixedSize(92, 22)
+        self.setFixedSize(66, 66)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setIconSize(QSize(32, 32))
+        self.setStyleSheet("QPushButton { border-radius: 33px; }")
+        # white waveform overlay shown only while speech is detected during recording
+        self.bars = LevelBars(self, bars=7, color_active=(255, 255, 255, 245),
+                              color_idle=(255, 255, 255, 245))
+        self.bars.setFixedSize(34, 20)
+        self.bars.move((66 - 34) // 2, (66 - 20) // 2 + 1)
         self.bars.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.bars.setStyleSheet("background:transparent; border:none;")
-        layout.addWidget(self.icon_label)
-        layout.addWidget(self.bars)
-        outer.addWidget(self.card)
-        self.setFixedSize(158, 56)
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.bars.set_active(True)
+        self.bars.hide()
         self.set_state("idle")
 
     def set_state(self, mode: str) -> None:
         self.state = mode
+        self._speaking = False
+        self.bars.hide()
+        self.bars.set_active(False)
         if mode == "recording":
-            background, border, icon = "rgba(127,29,29,245)", "#EF4444", "mic"
-            tip = "正在聆听 · 点击停止并整理\n右键菜单 · 双击打开窗口"
+            bg, border, icon = "#DC2626", "#FCA5A5", "stop"
+            tip = "录音中 · 未检测到说话时显示停止按钮，说话时显示音频波形\n点击停止并整理 · 双击打开窗口"
         elif mode == "busy":
-            background, border, icon = "rgba(51,65,85,245)", "#64748B", "hourglass"
-            tip = "转写/整理中 · 整理完成后悬浮条保持显示\n右键菜单 · 双击打开窗口"
+            bg, border, icon = "#475569", "#94A3B8", "hourglass"
+            tip = "转写/整理中 · 完成后保持显示，双击打开窗口"
         elif mode == "done":
-            background, border, icon = "rgba(20,83,45,245)", "#22C55E", "mic"
+            bg, border, icon = "#16A34A", "#86EFAC", "mic"
             tip = "整理完成 · 双击打开查看 · 单击继续说话"
         else:
-            background, border, icon = "rgba(29,78,216,245)", "#60A5FA", "mic"
+            bg, border, icon = "#2563EB", "#93C5FD", "mic"
             tip = "点击开始说话 · 拖动移动 · 双击打开窗口"
-        self.card.setStyleSheet(
-            "#ballcard {{ background:{}; border:1px solid {}; border-radius:18px; }}".format(background, border))
-        self.icon_label.setPixmap(_icon(icon).pixmap(QSize(26, 26)))
+        self.setStyleSheet(
+            "QPushButton {{ background-color: {}; border: 2px solid {}; border-radius: 33px; padding: 0px; }}"
+            "QPushButton:hover {{ background-color: {}; }}".format(
+                bg, border, "#B91C1C" if mode == "recording" else ("#1D4ED8" if mode == "idle" else bg)))
+        self.setIcon(_icon(icon))
         self.setToolTip(tip)
-        self.bars.set_active(mode == "recording")
 
     def set_level(self, rms: int, active: bool) -> None:
-        if self.state == "done":
-            self.set_state("recording" if active else "idle")
-        self.bars.set_level(rms, active)
+        if self.state != "recording":
+            return
+        speaking = bool(active) and int(rms) >= self.SPEECH_RMS
+        if speaking:
+            if not self._speaking:
+                self._speaking = True
+                self.setIcon(QIcon())
+                self.bars.show()
+                self.bars.raise_()
+            self.bars.set_level(rms, True)
+        elif self._speaking:
+            self._speaking = False
+            self.bars.hide()
+            self.setIcon(_icon("stop"))
 
     def reset_levels(self) -> None:
         self.bars.reset()
+        if self.state == "recording":
+            self._speaking = False
+            self.bars.hide()
+            self.setIcon(_icon("stop"))
 
     def _menu(self, global_pos) -> None:
         menu = QMenu(self)
