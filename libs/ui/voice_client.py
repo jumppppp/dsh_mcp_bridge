@@ -1947,7 +1947,14 @@ def main(argv: list[str] | None = None) -> int:
                     window.raise_()
                     window.activateWindow()
                     try:
-                        ctypes.windll.user32.SetForegroundWindow(int(window.winId()))
+                        user32 = ctypes.windll.user32
+                        hwnd = int(window.winId())
+                        user32.ShowWindow(hwnd, 9)
+                        user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
+                        user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
+                        user32.SetForegroundWindow(hwnd)
+                        user32.keybd_event(0x12, 0, 0, 0)
+                        user32.keybd_event(0x12, 0, 2, 0)
                     except Exception:  # noqa: BLE001
                         pass
             except Exception:  # noqa: BLE001

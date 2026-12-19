@@ -204,3 +204,10 @@ python -B tests/live_v2_acceptance.py --transport http
 - 语音窗口进程在 `main()` 创建 Windows 命名事件 `dsh-mcp-voice-reveal-<pid>`（CreateEventW），并每 300ms 轮询 `WaitForSingleObject`；一旦触发就 `showNormal/show/raise_/activateWindow/SetForegroundWindow`。
 - 托盘左键/双击或“语音输入…”：若 `voice.pid` 存活且有可见窗口，调用 `_signal_voice_reveal(pid)`（OpenEventW+SetEvent），不再仅提示“已在运行”；若未运行则启动新窗口；若进程僵死（无可见窗口）则清理并重启。
 - 实测：_signal_voice_reveal 对已运行进程发送事件后，voice.log 记录 `reveal_from_tray`，窗口提升到前台。
+
+
+### 托盘静默激活（2.0.13）
+
+- `voice_input` 成功打开/激活/复用窗口时**不再弹任何通知**；只有真正异常才提示失败。
+- 托盘激活已运行窗口改为：EnumWindows 找出该 pid 的所有可见窗口 → `ShowWindow(SW_RESTORE)` + `BringWindowToTop` + 两次 `SetWindowPos`（先 TOPMOST 再 NOTOPMOST，不改尺寸/位置） + `SetForegroundWindow` + 模拟 ALT 键绕过前台锁；同时仍发 `dsh-mcp-voice-reveal-<pid>` 命名事件作应用内兜底。
+- 语音窗口侧事件处理也加 SW_RESTORE + TOPMOST/NOTOPMOST + SetForegroundWindow + ALT 键；这样即使窗口未置顶、被压在其他程序下面，也能被托盘点击带到前面。

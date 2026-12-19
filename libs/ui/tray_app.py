@@ -201,17 +201,49 @@ def _pid_has_visible_window(pid: int) -> bool:
 
 
 def _signal_voice_reveal(pid: int) -> bool:
+    """Raise ALL visible windows owned by pid, then also signal the in-app event fallback."""
+    raised = False
     try:
         import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
+        handles = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def callback(hwnd, _lparam):
+            owner = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value == pid and user32.IsWindowVisible(hwnd):
+                handles.append(hwnd)
+            return True
+
+        user32.EnumWindows(callback, 0)
+        for hwnd in handles:
+            try:
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.BringWindowToTop(hwnd)
+                user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)  # HWND_TOPMOST then...
+                user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)  # NOTOPMOST, keep size/pos
+                user32.SetForegroundWindow(hwnd)
+                raised = True
+            except Exception:  # noqa: BLE001
+                pass
+        # Windows foreground lock: simulate ALT key so SetForegroundWindow succeeds.
+        if raised:
+            try:
+                user32.keybd_event(0x12, 0, 0, 0)
+                user32.keybd_event(0x12, 0, 2, 0)
+            except Exception:  # noqa: BLE001
+                pass
+        # In-process fallback (only works if the voice client is still polling).
         handle = kernel32.OpenEventW(0x0002, False, "dsh-mcp-voice-reveal-{}".format(pid))
-        if not handle:
-            return False
-        kernel32.SetEvent(handle)
-        kernel32.CloseHandle(handle)
-        return True
+        if handle:
+            kernel32.SetEvent(handle)
+            kernel32.CloseHandle(handle)
     except Exception:  # noqa: BLE001
         return False
+    return raised
 
 
 def ensure_voice() -> bool:
@@ -343,14 +375,12 @@ def main(argv: list[str] | None = None) -> int:
 
     def voice_input(_icon=None, _item=None) -> None:
         now = time.time()
-        if now - state.get("last_voice", 0.0) < 1.2:
+        if now - state.get("last_voice", 0.0) < 0.8:
             return
         state["last_voice"] = now
         try:
-            if ensure_voice():
-                notify("语音输入窗口已打开")
-            else:
-                notify("语音输入窗口已在运行")
+            # Silent: revealing an already-open window is normal, no toast needed.
+            ensure_voice()
         except Exception as error:  # noqa: BLE001
             state["last_voice"] = 0.0
             notify("打开语音窗口失败：" + str(error)[:160])
