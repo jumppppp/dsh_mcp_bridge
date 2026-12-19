@@ -211,3 +211,10 @@ python -B tests/live_v2_acceptance.py --transport http
 - `voice_input` 成功打开/激活/复用窗口时**不再弹任何通知**；只有真正异常才提示失败。
 - 托盘激活已运行窗口改为：EnumWindows 找出该 pid 的所有可见窗口 → `ShowWindow(SW_RESTORE)` + `BringWindowToTop` + 两次 `SetWindowPos`（先 TOPMOST 再 NOTOPMOST，不改尺寸/位置） + `SetForegroundWindow` + 模拟 ALT 键绕过前台锁；同时仍发 `dsh-mcp-voice-reveal-<pid>` 命名事件作应用内兜底。
 - 语音窗口侧事件处理也加 SW_RESTORE + TOPMOST/NOTOPMOST + SetForegroundWindow + ALT 键；这样即使窗口未置顶、被压在其他程序下面，也能被托盘点击带到前面。
+
+
+### 2.0.14 托盘静默激活增强
+
+- `voice_input` 已运行/已打开时**完全静默**，不再弹 toast；仅失败时通知。
+- 托盘点击激活：从托盘进程枚举该 pid 的可见窗口，用 `ShowWindow(SW_RESTORE)`/`BringWindowToTop`/`SetWindowPos`/`SetForegroundWindow`+ALT 键；同时向语音进程发命名事件。
+- 语音进程收到事件后调用 `VoiceWindow.reveal_to_front()`：**临时置顶 1.5 秒**（再按 `top_var` 恢复），`AttachThreadInput` 连接前台线程 + ALT 键 + `SetForegroundWindow` + `SetFocus`，实测未置顶窗口被其他程序覆盖时托盘点击后**前台 pid 变为语音进程**（activated=True）。
