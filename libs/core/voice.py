@@ -63,6 +63,7 @@ DEFAULT_SETTINGS = {
     "provider_id": "",
     "idle_stop": {"enabled": True, "seconds": 30},
     "window": {"topmost": True, "alpha": 0.94, "geometry": ""},
+    "workspace_colors": {},
     "llm": {
         "enabled": True,
         "provider": "ollama",

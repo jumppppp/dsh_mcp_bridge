@@ -319,6 +319,10 @@ class FloatingBall(QPushButton):
 
     def __init__(self, owner):
         super().__init__(None)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+                            | Qt.WindowType.WindowStaysOnTopHint
+                            | Qt.WindowType.NoDropShadowWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.owner = owner
         self.state = "idle"
         self._speaking = False
@@ -1105,7 +1109,22 @@ class VoiceWindow(QWidget):
     def _on_sessions(self, sessions: list) -> None:
         self.sessions = list(sessions or [])
         workspaces = sorted({str(s.get("cwd") or "") for s in self.sessions if s.get("cwd")})
-        self._ws_colors = {ws: _WS_PALETTE[i % len(_WS_PALETTE)] for i, ws in enumerate(workspaces)}
+        mapping = self.settings.setdefault("workspace_colors", {})
+        if not isinstance(mapping, dict):
+            mapping = {}
+            self.settings["workspace_colors"] = mapping
+        changed = False
+        for ws in workspaces:
+            if mapping.get(ws) not in _WS_PALETTE:
+                used = {mapping.get(other) for other in workspaces if other != ws}
+                pick = next((color for color in _WS_PALETTE if color not in used), None)
+                if pick is None:
+                    pick = _WS_PALETTE[len(mapping) % len(_WS_PALETTE)]
+                mapping[ws] = pick
+                changed = True
+        self._ws_colors = {ws: mapping[ws] for ws in workspaces}
+        if changed:
+            self._save_settings()
         self.ws_box.blockSignals(True)
         self.ws_box.clear()
         self.ws_box.addItem("全部工作区", "")

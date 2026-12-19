@@ -150,3 +150,8 @@ python -B tests/live_v2_acceptance.py --transport http
 - 停顿自动停止：`voice.py DEFAULT_SETTINGS["idle_stop"]={"enabled": True, "seconds": 30}`；面板页 `vIdleEnabled`（class=sel）/`vIdleSeconds`（5–600）；客户端 `idle_stop_enabled/idle_stop_seconds` 从 settings 读取并在 `_sync_window_from_disk` 实时刷新；`_tick` 用 `now-_last_loud >= idle_stop_seconds`，所有提示文案动态显示秒数；`_save_settings` 合并保存时保留 fresh `idle_stop`。
 - 崩溃/诊断日志：`main()` 启用 `faulthandler` 写 `data/state/voice-crash.log`；`_client_log("startup"/"record_start"/"record_stop"/"transcribe_client"/"optimize_client"/"send_client")` 写 `voice.log`。悬浮条不自动展开主窗口是为了消除“像闪退”的体验：整理完成后保留绿色小条，双击才展开。
 - 回归注意：`tests/test_voice_core.py`、面板/JS 测试通过；本轮 UI/麦克风行为已在真实平台脚本验证（最小化位置、录音/停止、隐藏完成保留小条、最小 440×560 钳制）。
+
+### 工作区配色持久化（2.0.7）
+
+- 工作区颜色保存在 `voice-settings.json.workspace_colors`（cwd → 调色板颜色）；首次见到某工作区按排序选一个未占用的颜色并写回，之后启动/新增工作区不会改变已有工作区的颜色；调色板用完才循环复用。
+- 关联：`_on_sessions` 负责分配并 `_save_settings()`；`_save_settings` 合并保存保留本地 `workspace_colors`；`DEFAULT_SETTINGS` 增加空映射。
