@@ -651,13 +651,19 @@ class NotificationMonitor(QObject):
     # 活跃: queued/starting/running/waiting_approval/waiting_input/interrupting
     # 结算: completed/interrupted/context_exhausted/error (settled_status)
     STATE_POLICY = {
-        "completed": ("done", "运行完成", 3, "绿色"),
+        "completed": ("done", "运行完成", 5, "绿色"),
         "waiting_approval": ("need", "需要授权", 10, "橙色"),
         "waiting_input": ("need", "需要你回复", 10, "橙色"),
         "error": ("alert", "运行出错", 10, "红色"),
         "interrupted": ("alert", "运行中断", 10, "红色"),
         "context_exhausted": ("alert", "上下文已满", 10, "红色"),
     }
+
+    def settings(self) -> dict:
+        try:
+            return api("/api/voice/settings", timeout=2.0) or {}
+        except Exception:  # noqa: BLE001
+            return {}
 
     def __init__(self, interval_ms: int = 3000):
         super().__init__()
@@ -683,6 +689,14 @@ class NotificationMonitor(QObject):
             except Exception:  # noqa: BLE001
                 rows = []
             try:
+                ns_all = {}
+                try:
+                    ns_all = self.settings().get("notifications") or {}
+                except Exception:  # noqa: BLE001
+                    pass
+                if ns_all and ns_all.get("enabled") is False:
+                    self._seen.clear()
+                    return
                 for row in rows:
                     if not isinstance(row, dict):
                         continue
@@ -693,19 +707,29 @@ class NotificationMonitor(QObject):
                     pending = row.get("pending_interactions") or []
                     name = str(row.get("name") or sid[:14])[:28]
                     needs = status in ("waiting_approval", "waiting_input") or bool(pending)
+                    ns = {}
+                    try:
+                        ns = self.settings().get("notifications") or {}
+                    except Exception:  # noqa: BLE001
+                        pass
                     if needs:
                         # pending_interactions 非空也按需要处理；授权优先于提问
                         effective = "waiting_approval" if status == "waiting_approval" or any(
                             (i or {}).get("kind") == "approval" for i in pending) else "waiting_input"
                         kind, title, seconds, _color = self.STATE_POLICY.get(
                             effective, ("need", "需要你处理", 10, "橙色"))
+                        seconds = max(1, min(60, int(ns.get("need_seconds", seconds) or seconds)))
                         sig = (status, len(pending),
                                tuple(str((i or {}).get("id") or (i or {}).get("interaction_id") or "") for i in pending))
                         what = "授权" if effective == "waiting_approval" else "回复"
                         body = "会话「{}」正在等待{}".format(name, what)
                     elif status in ("completed", "error", "interrupted", "context_exhausted"):
                         kind, title, seconds, _color = self.STATE_POLICY.get(
-                            status, ("done", "运行结束", 3, "绿色"))
+                            status, ("done", "运行结束", 5, "绿色"))
+                        if kind == "done":
+                            seconds = max(1, min(60, int(ns.get("done_seconds", seconds) or seconds)))
+                        else:
+                            seconds = max(1, min(60, int(ns.get("alert_seconds", seconds) or seconds)))
                         sig = (status, str(row.get("settled_at") or ""))
                         body = "会话「{}」{}".format(name, title)
                     else:

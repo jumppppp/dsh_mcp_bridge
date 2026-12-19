@@ -80,6 +80,12 @@ DEFAULT_SETTINGS = {
     "language": "auto",
     "provider_id": "",
     "idle_stop": {"enabled": True, "seconds": 30},
+    "notifications": {
+        "enabled": True,
+        "done_seconds": 5,
+        "need_seconds": 10,
+        "alert_seconds": 10,
+    },
     "window": {"topmost": True, "alpha": 0.94, "geometry": ""},
     "workspace_colors": {},
     "task_optimizer": {
@@ -271,11 +277,27 @@ def task_context_hint(session_id: str) -> str:
     )
 
 
+TASK_OPTIMIZER_RULE7 = (
+    "7. final_prompt 必须包含目标会话的 session 信息，并写明：执行 AI 如果觉得上下文不够全面，"
+    "可以调用 dsh_mcp_bridge 工具按需获取更多上下文；获取后只读，不要执行其他操作。"
+)
+
+
+def ensure_optimizer_system_prompt(system: str) -> str:
+    """Guarantee the read-only-context rule is present, even with old saved prompts."""
+    value = str(system or "").strip()
+    if not value:
+        return DEFAULT_TASK_OPTIMIZER_PROMPT
+    if "dsh_mcp_bridge" not in value:
+        value = value.rstrip() + "\n" + TASK_OPTIMIZER_RULE7
+    return value
+
+
 def build_task_optimizer_messages(original: str, cleaned: str, extra_prompt: str,
                                   session: dict, history: list, workspace: dict,
                                   settings: dict | None = None) -> tuple[str, str]:
     cfg = (settings or {}).get("task_optimizer") or {}
-    system = str(cfg.get("system_prompt") or "").strip() or DEFAULT_TASK_OPTIMIZER_PROMPT
+    system = ensure_optimizer_system_prompt(cfg.get("system_prompt"))
     max_messages = max(1, min(30, int(cfg.get("context_messages", 8))))
     hist_lines = []
     for item in (history or [])[-max_messages:]:
@@ -338,7 +360,7 @@ def build_fork_optimizer_messages(original: str, cleaned: str, extra_prompt: str
                                   settings: dict | None = None) -> tuple[str, str]:
     """Prompt for a forked session: it already inherits the source conversation context."""
     cfg = (settings or {}).get("task_optimizer") or {}
-    system = str(cfg.get("system_prompt") or "").strip() or DEFAULT_TASK_OPTIMIZER_PROMPT
+    system = ensure_optimizer_system_prompt(cfg.get("system_prompt"))
     user = "\n\n".join([
         "【模式】当前会话分支（fork 自原会话，已继承原会话上下文与工作目录）",
         "请直接利用本分支已继承的上下文完成下面的任务，不要重新总结全部历史，也不要执行任务本身。",
@@ -377,7 +399,13 @@ def load_settings() -> dict:
         data = json.loads(settings_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         data = {}
-    return _merge(DEFAULT_SETTINGS, data if isinstance(data, dict) else {})
+    merged = _merge(DEFAULT_SETTINGS, data if isinstance(data, dict) else {})
+    try:
+        opt = merged.setdefault("task_optimizer", {})
+        opt["system_prompt"] = ensure_optimizer_system_prompt(opt.get("system_prompt"))
+    except Exception:  # noqa: BLE001
+        pass
+    return merged
 
 
 def save_settings(value: dict) -> dict:

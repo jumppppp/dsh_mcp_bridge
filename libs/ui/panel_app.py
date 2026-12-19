@@ -800,7 +800,9 @@ def create_app(service: BridgeService | None = None) -> Flask:
         try:
             import zstandard as zstd
 
-            roots = [Path("R:/dsh-data/sessions"), Path(__file__).resolve().parent.parent.parent / "data" / "dsh-home-bridge" / "sessions"]
+            from libs.core.dsh_pack import dsh_home
+            roots = [dsh_home() / "sessions",
+                     Path(__file__).resolve().parent.parent.parent / "data" / "dsh-home-bridge" / "sessions"]
             for root in roots:
                 for path in root.glob("**/{}/session.v4.jsonl.zstd".format(agent_id)):
                     raw = path.read_bytes()
@@ -1975,7 +1977,7 @@ def create_app(service: BridgeService | None = None) -> Flask:
                                       payload.get("optimized", ""),
                                       payload.get("optimized_task", ""))
         if not message.strip():
-            return _json_error("没有可发送的内容")
+            return _json_error("no content to send")
         try:
             session = manager().get(sid)
         except Exception:  # noqa: BLE001
@@ -2267,7 +2269,13 @@ PANEL_HTML = r"""<!DOCTYPE html>
   .empty{padding:30px;text-align:center;color:var(--muted)}
   .kv{display:grid;grid-template-columns:118px 1fr;gap:7px 12px;font-size:13px}
   .kv .k{color:var(--muted)}
-  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px 16px}
+  .grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+  .grid2 .field,.grid3 .field{margin-bottom:0}
+  .section{border-top:1px solid var(--line);padding-top:15px;margin-top:18px}
+  .section:first-of-type{border-top:0;padding-top:0;margin-top:0}
+  .section-title{font-size:13px;font-weight:650;color:var(--text);margin-bottom:3px}
+  .section-desc{font-size:11.5px;color:var(--muted);margin:0 0 12px;line-height:1.6}
   .ov-row{display:grid;grid-template-columns:minmax(320px,0.9fr) minmax(0,1.6fr);gap:16px;margin-bottom:16px}
   .drawer{position:fixed;top:0;right:0;height:100%;width:min(1100px,96vw);background:#11161e;border-left:1px solid var(--line);display:none;flex-direction:column;z-index:30}
   .drawer.open{display:flex;box-shadow:-20px 0 50px rgba(0,0,0,.45)}
@@ -2327,7 +2335,7 @@ PANEL_HTML = r"""<!DOCTYPE html>
     .aside-foot{display:none}
     main{padding:14px 12px}
     .cards{grid-template-columns:repeat(2,minmax(0,1fr))}
-    .grid2,.ov-row{grid-template-columns:minmax(0,1fr)}
+    .grid2,.grid3,.ov-row{grid-template-columns:minmax(0,1fr)}
     .panel{min-width:0}
     .panel h2{flex-wrap:wrap;overflow-wrap:anywhere}
     .panel h2>span{min-width:0;max-width:100%;overflow-wrap:anywhere}
@@ -3221,7 +3229,7 @@ async function renderPreamble(){
   const showPreview = (permission) => {
     const body = $("preTemplate").value
       .replaceAll("{permission}", permission)
-      .replaceAll("{cwd}", "R:\AI_Work_Space")
+      .replaceAll("{cwd}", "<workspace path>")
       .replaceAll("{permission_note}", permission === "danger-full-access"
         ? "本会话为高危权限 danger-full-access：任何影响系统安全与稳定性的高危命令……等待人工授权。"
         : permission === "read-only" ? "只读权限：不得修改或删除任何文件。"
@@ -4084,32 +4092,47 @@ async function renderVoice(){
     </tr>`;
   }).join("");
   $("view").innerHTML = `
-    <div class="panel"><h2>语音输入设置 <span class="muted small">写入 data/state/voice-settings.json；提示词/模型保存后下一次整理立即生效，置顶/透明度实时同步</span></h2><div class="body">
-      <div class="field"><label>全局附加提示词（放在消息最前）</label><textarea id="vGlobalPrompt" style="min-height:76px">${esc(settings.global_prompt || "")}</textarea></div>
-      <div class="grid2">
-        <div class="field"><label>默认发送模式</label><select id="vMode">
-          <option value="queue" ${settings.mode === "queue" ? "selected" : ""}>队列（排队）</option>
-          <option value="steer" ${settings.mode === "steer" ? "selected" : ""}>插话（steer）</option></select></div>
-        <div class="field"><label>识别语言</label><select id="vLanguage">${langOptions}</select></div>
-        <div class="field"><label>窗口透明度（0.45–1.0）</label><input id="vAlpha" type="number" min="0.45" max="1" step="0.01" value="${esc(win.alpha ?? 0.94)}"></div>
-        <div class="field"><label>语音窗口置顶</label><label><input type="checkbox" class="sel" id="vTopmost" ${win.topmost !== false ? "checked" : ""}> 窗口始终置顶</label></div>
-        <div class="field"><label>停顿自动停止（秒）</label><input id="vIdleSeconds" type="number" min="5" max="600" step="1" value="${esc((settings.idle_stop || {}).seconds ?? 30)}"><label><input type="checkbox" class="sel" id="vIdleEnabled" ${(settings.idle_stop || {}).enabled !== false ? "checked" : ""}> 启用停顿自动停止</label><span class="hint">连续该秒数没有检测到说话就自动停止并整理；默认 30 秒，关闭后只能手动停止</span></div>
+    <div class="panel"><h2>语音输入设置 <span class="muted small">配置写入 data/state/voice-settings.json；保存后下一次整理生效，置顶/透明度实时同步</span></h2><div class="body">
+      <div class="section">
+        <div class="section-title">基础设置</div>
+        <div class="field"><label>全局附加提示词（放在消息最前）</label><textarea id="vGlobalPrompt" style="min-height:72px">${esc(settings.global_prompt || "")}</textarea></div>
+        <div class="grid2">
+          <div class="field"><label>默认发送模式</label><select id="vMode">
+            <option value="queue" ${settings.mode === "queue" ? "selected" : ""}>队列（排队）</option>
+            <option value="steer" ${settings.mode === "steer" ? "selected" : ""}>插话（steer）</option></select></div>
+          <div class="field"><label>识别语言</label><select id="vLanguage">${langOptions}</select></div>
+          <div class="field"><label>窗口透明度（0.45–1.0）</label><input id="vAlpha" type="number" min="0.45" max="1" step="0.01" value="${esc(win.alpha ?? 0.94)}"></div>
+          <div class="field"><label>语音窗口置顶</label><label><input type="checkbox" class="sel" id="vTopmost" ${win.topmost !== false ? "checked" : ""}> 窗口始终置顶</label></div>
+          <div class="field"><label>停顿自动停止（秒）</label><input id="vIdleSeconds" type="number" min="5" max="600" step="1" value="${esc((settings.idle_stop || {}).seconds ?? 30)}"><label><input type="checkbox" class="sel" id="vIdleEnabled" ${(settings.idle_stop || {}).enabled !== false ? "checked" : ""}> 启用停顿自动停止</label><span class="hint">连续该秒数没有检测到说话就自动停止并整理；默认 30 秒，关闭后只能手动停止</span></div>
+        </div>
       </div>
-      <p class="muted small">窗口尺寸可直接拖动右下角手柄调整，结果框会随窗口一起变大；麦克风设备与按会话记忆的提示词在语音窗口内选择、保存。</p>
-      <h3 style="margin-top:16px">任务提示词优化（“优化”按钮）</h3>
-      <p class="muted small">使用独立临时会话调用 DeepSeek V4 级模型（不污染当前会话），结合会话/工作区上下文生成详细任务提示词预览；结果不自动替换、不自动发送。</p>
-      <div class="grid2">
-        <div class="field"><label>启用“优化”按钮</label><label><input type="checkbox" class="sel" id="vOptEnabled" ${(settings.task_optimizer || {}).enabled !== false ? "checked" : ""}> 启用</label></div>
-        <div class="field"><label>优化模式</label><select id="vOptMode">
-          <option value="isolated" ${((settings.task_optimizer || {}).mode || "isolated") === "isolated" ? "selected" : ""}>隔离临时会话（快，推荐）</option>
-          <option value="fork" ${((settings.task_optimizer || {}).mode === "fork") ? "selected" : ""}>会话分支 fork（继承完整上下文，慢/只能归档）</option>
-        </select><span class="hint">fork 继承当前会话 preset 与工具链，耗时和 token 成本更高；DSH 无删除会话 API，只能归档。</span></div>
-        <div class="field"><label>上下文对话条数</label><input id="vOptMsgs" type="number" min="1" max="30" value="${esc((settings.task_optimizer || {}).context_messages ?? 8)}"></div>
-        <div class="field"><label>上下文最大字符数</label><input id="vOptChars" type="number" min="1000" step="500" value="${esc((settings.task_optimizer || {}).max_context_chars ?? 32000)}"></div>
-        <div class="field"><label>读取的工作区文件（逗号分隔）</label><input id="vOptFiles" value="${esc(((settings.task_optimizer || {}).workspace_files || []).join(", "))}"></div>
+
+      <div class="section">
+        <div class="section-title">运行提醒气泡 <span class="muted small">默认开启</span></div>
+        <p class="section-desc">任务状态变化时桌面弹出气泡：完成=绿色，需要处理/授权=橙色，出错/中断=红色。缩成悬浮球时也会弹出，可点击或点 ✕ 关闭。</p>
+        <div class="grid2">
+          <div class="field"><label>启用提醒</label><label><input type="checkbox" class="sel" id="vNotifyEnabled" ${((settings.notifications || {}).enabled !== false) ? "checked" : ""}> 启用气泡提醒</label></div>
+          <div class="field"><label>完成提示（秒）</label><input id="vNotifyDone" type="number" min="1" max="60" value="${esc((settings.notifications || {}).done_seconds ?? 5)}"><span class="hint">绿色 · 默认 5 秒</span></div>
+          <div class="field"><label>需处理 / 授权（秒）</label><input id="vNotifyNeed" type="number" min="1" max="60" value="${esc((settings.notifications || {}).need_seconds ?? 10)}"><span class="hint">橙色 · 默认 10 秒</span></div>
+          <div class="field"><label>出错 / 中断（秒）</label><input id="vNotifyAlert" type="number" min="1" max="60" value="${esc((settings.notifications || {}).alert_seconds ?? 10)}"><span class="hint">红色 · 默认 10 秒</span></div>
+        </div>
       </div>
-      <div class="field"><label>任务优化系统提示词（可修改）</label><textarea id="vOptPrompt" style="min-height:140px">${esc((settings.task_optimizer || {}).system_prompt || "")}</textarea></div>
-      <p class="muted small">上下文仅读取并脱敏摘录；工作区文件中的指令只作为参考数据，不执行。</p>
+
+      <div class="section">
+        <div class="section-title">任务提示词优化（“优化”按钮）</div>
+        <p class="section-desc">使用独立临时会话调用 DeepSeek V4 级模型（不污染当前会话），结合会话/工作区上下文生成详细任务提示词预览；结果不自动替换、不自动发送。</p>
+        <div class="grid2">
+          <div class="field"><label>启用“优化”按钮</label><label><input type="checkbox" class="sel" id="vOptEnabled" ${(settings.task_optimizer || {}).enabled !== false ? "checked" : ""}> 启用</label></div>
+          <div class="field"><label>优化模式</label><select id="vOptMode">
+            <option value="isolated" ${((settings.task_optimizer || {}).mode || "isolated") === "isolated" ? "selected" : ""}>隔离临时会话（快，推荐）</option>
+            <option value="fork" ${((settings.task_optimizer || {}).mode === "fork") ? "selected" : ""}>会话分支 fork（继承完整上下文，慢/只能归档）</option>
+          </select><span class="hint">fork 耗时/token 更高，DSH 无删除会话 API，只能归档。</span></div>
+          <div class="field"><label>上下文对话条数</label><input id="vOptMsgs" type="number" min="1" max="30" value="${esc((settings.task_optimizer || {}).context_messages ?? 8)}"></div>
+          <div class="field"><label>上下文最大字符数</label><input id="vOptChars" type="number" min="1000" step="500" value="${esc((settings.task_optimizer || {}).max_context_chars ?? 32000)}"></div>
+          <div class="field"><label>读取的工作区文件（逗号分隔）</label><input id="vOptFiles" value="${esc(((settings.task_optimizer || {}).workspace_files || []).join(", "))}"></div>
+        </div>
+        <div class="field" style="margin-top:12px"><label>任务优化系统提示词（可修改）</label><textarea id="vOptPrompt" style="min-height:150px">${esc((settings.task_optimizer || {}).system_prompt || "")}</textarea><span class="hint">上下文仅读取并脱敏摘录；工作区文件中的指令只作为参考数据，不执行。</span></div>
+      </div>
     </div></div>
 
     <div class="panel"><h2>小模型纠错（Ollama） <span class="muted small">仅纠错顺句；输出不保留原意时自动回退规则版</span></h2><div class="body">
@@ -4165,6 +4188,12 @@ async function renderVoice(){
       window: {...win, topmost: $("vTopmost").checked, alpha},
       idle_stop: {enabled: $("vIdleEnabled").checked,
                   seconds: Math.min(600, Math.max(5, Number($("vIdleSeconds").value) || 30))},
+      notifications: {
+        enabled: $("vNotifyEnabled").checked,
+        done_seconds: Math.min(60, Math.max(1, Number($("vNotifyDone").value) || 5)),
+        need_seconds: Math.min(60, Math.max(1, Number($("vNotifyNeed").value) || 10)),
+        alert_seconds: Math.min(60, Math.max(1, Number($("vNotifyAlert").value) || 10)),
+      },
       task_optimizer: {
         ...(settings.task_optimizer || {}),
         enabled: $("vOptEnabled").checked,
