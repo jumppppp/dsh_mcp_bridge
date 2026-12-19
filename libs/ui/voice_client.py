@@ -567,6 +567,7 @@ class VoiceWindow(QWidget):
         self._opt_base = ""
         self._auto_note = False
         self._global_prompt_dirty = False
+        self.task_optimizer_enabled = bool((self.settings.get("task_optimizer") or {}).get("enabled", True))
         self._last_sent = None
         self._pending_send = False
         idle = self.settings.get("idle_stop") or {}
@@ -656,6 +657,7 @@ class VoiceWindow(QWidget):
         self.set_always_on_top(self.top_var)
         idle = self.settings.get("idle_stop") or {}
         self.idle_stop_enabled = bool(idle.get("enabled", True))
+        self.task_optimizer_enabled = bool((self.settings.get("task_optimizer") or {}).get("enabled", True))
         try:
             self.idle_stop_seconds = max(5.0, min(600.0, float(idle.get("seconds", 30))))
         except (TypeError, ValueError):
@@ -976,6 +978,17 @@ class VoiceWindow(QWidget):
             " font-size:12px; }"
             "QPushButton:hover { color:#FCA5A5; border-color:#EF4444; background:rgba(239,68,68,0.10); }")
         self.clear_btn.clicked.connect(self.clear_results)
+        self.optimize_btn = QPushButton("优化")
+        self.optimize_btn.setFixedSize(58, 34)
+        self.optimize_btn.setCursor(Qt.PointingHandCursor)
+        self.optimize_btn.setToolTip("结合当前会话与工作区上下文，生成专业任务提示词预览（不自动替换/发送）")
+        self.optimize_btn.setStyleSheet(
+            "QPushButton { color:#FDE68A; background:rgba(245,158,11,0.10); border:1px solid #B45309;"
+            " border-radius:9px; font-size:12px; font-weight:600; }"
+            "QPushButton:hover { background:rgba(245,158,11,0.22); color:#FEF3C7; }"
+            "QPushButton:disabled { color:#64748B; border-color:#334155; background:transparent; }")
+        self.optimize_btn.clicked.connect(self.optimize_task)
+        foot.addWidget(self.optimize_btn)
         self.reopt_btn = QPushButton("重新整理")
         self.reopt_btn.setFixedSize(84, 34)
         self.reopt_btn.setCursor(Qt.PointingHandCursor)
@@ -1009,6 +1022,7 @@ class VoiceWindow(QWidget):
         self.resize(452, 500)
         self.send_btn.setEnabled(False)
         self.reopt_btn.setEnabled(False)
+        self.optimize_btn.setEnabled(False)
 
     def _global_css(self) -> str:
         return """
@@ -1066,6 +1080,8 @@ class VoiceWindow(QWidget):
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
+        task_opt = (data or {}).get("task_optimizer") or {}
+        self.task_optimizer_enabled = bool(task_opt.get("enabled", getattr(self, "task_optimizer_enabled", True)))
         idle = (data or {}).get("idle_stop") or {}
         self.idle_stop_enabled = bool(idle.get("enabled", self.idle_stop_enabled))
         try:
@@ -1310,6 +1326,9 @@ class VoiceWindow(QWidget):
         busy = bool(getattr(self, "recording", False)) or self.mic.mode == "busy"
         pending = bool(getattr(self, "_pending_send", False))
         self.reopt_btn.setEnabled(bool(self.original_edit.toPlainText().strip()) and not busy and not pending)
+        self.optimize_btn.setVisible(bool(getattr(self, "task_optimizer_enabled", True)))
+        self.optimize_btn.setEnabled(bool(self.original_edit.toPlainText().strip()) and not busy and not pending
+                                      and bool(getattr(self, "task_optimizer_enabled", True)))
         self.send_btn.setEnabled(bool(self.original_edit.toPlainText().strip()
                                       or self.optimized_edit.toPlainText().strip()) and not busy and not pending)
 
@@ -1515,6 +1534,9 @@ class VoiceWindow(QWidget):
             elif self._busy_stage == "reoptimize":
                 self.state_label.setText("重新整理中…")
                 self._flash("全部原话 {} 字 · 已用 {}s".format(getattr(self, "_reopt_chars", 0), elapsed))
+            elif self._busy_stage == "optimize_task":
+                self.state_label.setText("优化中…")
+                self._flash("结合会话/工作区上下文生成任务提示词 · 已用 {}s".format(elapsed))
 
     def _flash(self, text: str, error: bool = False) -> None:
         self.hint_label.setText(text)
@@ -1560,6 +1582,16 @@ class VoiceWindow(QWidget):
             self._on_optimized(payload or {})
         elif kind == "reoptimized":
             self._on_reoptimized(payload or {})
+        elif kind == "optimized_task":
+            self._on_optimized_task(payload or {})
+        elif kind == "optimize_task_error":
+            self._busy_stage = ""
+            self._busy_start = 0.0
+            self.progress.setVisible(False)
+            self.mic.set_mode("idle")
+            self._flash("优化失败：" + str(payload)[:180], True)
+            self.state_label.setText("优化失败")
+            self._sync_ball()
         elif kind == "reoptimize_error":
             self._busy_stage = ""
             self._busy_start = 0.0
@@ -1866,6 +1898,85 @@ class VoiceWindow(QWidget):
                     seconds=round(time.time() - getattr(self, "_optimize_start", time.time()), 2))
         if not self.isVisible() and hasattr(self, "ball"):
             self.ball.set_state("done")
+
+    def optimize_task(self) -> None:
+        """Generate a context-aware detailed task prompt as a separate preview."""
+        if not getattr(self, "task_optimizer_enabled", True):
+            self._flash("任务优化已在面板中关闭", True)
+            return
+        if self.recording or self.mic.mode == "busy":
+            self._flash("正在录音/处理中，请稍后再优化")
+            return
+        session = self.current_session
+        if not session:
+            QMessageBox.information(self, "未选择会话", "请先选择要作为上下文的目标会话")
+            return
+        original = self.original_edit.toPlainText().strip()
+        cleaned = self.optimized_edit.toPlainText().strip()
+        if not original and not cleaned:
+            self._flash("没有可优化的内容", True)
+            return
+        self._save_session_texts()
+        payload = {
+            "session_id": str(session.get("session_id") or ""),
+            "title": str(session.get("title") or session.get("name") or ""),
+            "workspace": str(session.get("cwd") or ""),
+            "original": original,
+            "cleaned": cleaned,
+            "prompt": self.prompt_edit.toPlainText().strip(),
+        }
+        self._busy_start = time.time()
+        self._busy_stage = "optimize_task"
+        self.progress.setVisible(True)
+        self.mic.set_mode("busy")
+        self.state_label.setText("优化中…")
+        self._flash("正在读取会话/工作区上下文，请稍候…")
+        self._sync_ball()
+        _client_log("optimize_task", started=True, session_id=payload["session_id"],
+                    original_chars=len(original), cleaned_chars=len(cleaned))
+
+        def work():
+            try:
+                result = api("/api/voice/optimize-task", "POST", payload, timeout=300)
+                self._events.emit("optimized_task", result)
+            except Exception as error:  # noqa: BLE001
+                self._events.emit("optimize_task_error", str(error)[:180])
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_optimized_task(self, result: dict) -> None:
+        self._busy_stage = ""
+        self._busy_start = 0.0
+        self.progress.setVisible(False)
+        self.mic.set_mode("idle")
+        final = str(result.get("final_prompt") or "").strip()
+        if not final:
+            self._flash("优化未返回内容", True)
+            self.state_label.setText("优化失败")
+            self._sync_ball()
+            return
+        self._optimized_prompt = final
+        if not hasattr(self, "optimized_prompt_view"):
+            self.optimized_prompt_view = QPlainTextEdit()
+            self.optimized_prompt_view.setReadOnly(True)
+            self.optimized_prompt_view.setMinimumHeight(120)
+            self.result_card.layout().addWidget(_label("优化后的任务提示词（预览）", "#FBBF24", 11))
+            self.result_card.layout().addWidget(self.optimized_prompt_view)
+        self.optimized_prompt_view.setPlainText(final)
+        self.result_card.setVisible(True)
+        context = result.get("context") or {}
+        self.meta_label.setText("优化 · {} · {}s · 上下文 {} 字 / {} 条事件".format(
+            result.get("model") or result.get("provider") or "AI",
+            result.get("seconds") or 0,
+            context.get("workspace_chars") or 0,
+            context.get("history_events") or 0))
+        self.state_label.setText("优化完成（预览）")
+        self._flash("任务提示词已生成，可复制使用；原话/整理未修改")
+        self._relayout()
+        self._sync_ball()
+        _client_log("optimize_task", started=False, ok=True,
+                    seconds=result.get("seconds") or 0,
+                    model=result.get("model") or "", provider=result.get("provider") or "",
+                    final_chars=len(final))
 
     def _set_results(self, original: str, optimized: str) -> None:
         self.original_edit.setPlainText(original)

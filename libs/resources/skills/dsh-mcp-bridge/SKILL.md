@@ -160,3 +160,12 @@ capabilities 的目录信息不证明工具已被 Agent 实际调用。区分配
 - `voice_input` 已运行/已打开时**完全静默**，不再弹 toast；仅失败时通知。
 - 托盘点击激活：从托盘进程枚举该 pid 的可见窗口，用 `ShowWindow(SW_RESTORE)`/`BringWindowToTop`/`SetWindowPos`/`SetForegroundWindow`+ALT 键；同时向语音进程发命名事件。
 - 语音进程收到事件后调用 `VoiceWindow.reveal_to_front()`：**临时置顶 1.5 秒**（再按 `top_var` 恢复），`AttachThreadInput` 连接前台线程 + ALT 键 + `SetForegroundWindow` + `SetFocus`，实测未置顶窗口被其他程序覆盖时托盘点击后**前台 pid 变为语音进程**（activated=True）。
+
+
+### 任务提示词优化按钮（2.0.15）
+
+- 语音窗口底部新增 **优化** 按钮（位于 重新整理 左侧）：读取当前选中的会话/工作区上下文（会话标题、最近 N 条对话、工作区顶层目录与 README/AGENTS/pyproject/package.json 等脱敏摘录），把原话+整理+附加要求交给 **DeepSeek V4 级模型**生成结构化任务提示词；结果作为独立的只读预览（不自动替换原话/整理，不自动发送）。
+- 模型调用方式：通过 DSH Web 创建一个临时 read-only 会话（空临时目录，命名“DSH 语音优化（临时）”），单次发送提示词，等待完成后读取回答并**自动归档**、删除临时目录；不污染当前会话，不使用用户当前对话执行任务。当前默认模型为 local/deepseek-v4-flash（DeepSeek V4 Flash 级）。
+- 面板“语音输入”页新增“任务提示词优化”配置：启用开关、上下文对话条数（1–30）、上下文最大字符数（1000–30000）、读取文件列表、系统提示词；保存后对下一次优化生效；关闭后语音窗口隐藏“优化”按钮。
+- 日志/记录：`voice.log` 新增 `optimize_task`（会话、上下文字符/事件数、模型、耗时、parse_error）；`voice-history.jsonl` 新增 kind=optimize_task 记录（final_prompt 等），面板历史表以“优化”标记并可展开查看。
+- 实测：一次性会话通道 22.6s 返回 `deepseek-v4-flash` 并归档；UI 预览不修改原话/整理；按钮顺序为 `优化 → 重新整理 → 清空 → 发送`。

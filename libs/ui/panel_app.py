@@ -1801,6 +1801,85 @@ def create_app(service: BridgeService | None = None) -> Flask:
         return jsonify({"path": str(voice.log_path()), "exists": voice.log_path().is_file(),
                         "lines": voice.read_log_lines(lines)})
 
+    @app.post("/api/voice/optimize-task")
+    def voice_optimize_task_route() -> Response:
+        from ..core import voice
+
+        payload = request.get_json(silent=True) or {}
+        original = str(payload.get("original") or "").strip()
+        cleaned = str(payload.get("cleaned") or payload.get("optimized") or "").strip()
+        if not original and not cleaned:
+            return _json_error("原话或整理内容不能为空")
+        sid = str(payload.get("session_id") or "").strip()
+        session = None
+        if sid:
+            try:
+                session = manager().get(sid)
+            except Exception:  # noqa: BLE001
+                session = None
+        if session is None:
+            session = {"session_id": sid, "title": payload.get("title") or "",
+                       "cwd": payload.get("workspace") or ""}
+        settings = voice.load_settings()
+        cfg = settings.get("task_optimizer") or {}
+        history = {"events": []}
+        if sid:
+            try:
+                history = service.call(manager().external.web_history(sid, max_messages=20), timeout=30)
+            except Exception:  # noqa: BLE001
+                history = {"events": []}
+        workspace = voice.collect_workspace_context(str(session.get("cwd") or ""), settings)
+        system, user = voice.build_task_optimizer_messages(
+            original, cleaned or original, str(payload.get("prompt") or ""),
+            session, history.get("events") or [], workspace, settings)
+        started = time.time()
+        voice.voice_log("optimize_task", ok=True, stage="start", session_id=sid,
+                        original_chars=len(original), cleaned_chars=len(cleaned),
+                        workspace_chars=workspace.get("chars", 0),
+                        history_events=len(history.get("events") or []))
+        try:
+            result = service.call(
+                manager().external.voice_optimize_task(system, user), timeout=300)
+        except Exception as error:  # noqa: BLE001
+            detail = str(error)[:240]
+            voice.voice_log("optimize_task", ok=False, error=detail, session_id=sid,
+                            seconds=round(time.time() - started, 2))
+            return _json_error(detail, 502)
+        parsed = voice.parse_task_optimizer_output(result.get("answer") or "")
+        record = {
+            "kind": "optimize_task",
+            "session_id": sid,
+            "session_title": str(session.get("title") or session.get("name") or ""),
+            "workspace": str(session.get("cwd") or ""),
+            "original": original, "cleaned": cleaned,
+            "final_prompt": str(parsed.get("final_prompt") or ""),
+            "optimizer_session_id": result.get("optimizer_session_id") or "",
+            "model": result.get("model") or "", "provider": result.get("provider") or "",
+            "seconds": result.get("seconds") or 0,
+        }
+        try:
+            voice.append_history(record)
+        except Exception:  # noqa: BLE001
+            pass
+        voice.voice_log("optimize_task", ok=True, session_id=sid,
+                        optimizer_session_id=result.get("optimizer_session_id") or "",
+                        model=result.get("model") or "", provider=result.get("provider") or "",
+                        seconds=round(time.time() - started, 2),
+                        final_chars=len(str(parsed.get("final_prompt") or "")),
+                        workspace_chars=workspace.get("chars", 0),
+                        history_events=len(history.get("events") or []),
+                        parse_error=bool(parsed.get("parse_error")))
+        return jsonify({
+            "ok": True, "final_prompt": parsed.get("final_prompt") or "",
+            "parsed": parsed, "model": result.get("model") or "",
+            "provider": result.get("provider") or "",
+            "optimizer_session_id": result.get("optimizer_session_id") or "",
+            "seconds": result.get("seconds") or round(time.time() - started, 2),
+            "context": {"workspace_chars": workspace.get("chars", 0),
+                        "history_events": len(history.get("events") or []),
+                        "redacted": True},
+        })
+
     @app.get("/api/voice/history")
     def voice_history_route() -> Response:
         from ..core import voice
@@ -3954,8 +4033,9 @@ async function renderVoice(){
   const histRows = items.map(it => {
     const ok = it.success !== false;
     const when = [it.ts, it.recorded_at && it.recorded_at !== it.ts ? "说话 " + it.recorded_at : ""].filter(Boolean).join(" · ");
-    const shown = (it.optimized || it.original || it.message || "").replace(/\s+/g, " ").trim();
+    const shown = (it.final_prompt || it.optimized || it.original || it.message || "").replace(/\s+/g, " ").trim();
     const detail = [
+      (it.kind === "optimize_task" ? "优化任务提示词：" + (it.final_prompt || "") : ""),
       "原话：" + (it.original || ""),
       "整理：" + (it.optimized || ""),
       "附加提示词：" + (it.prompt || ""),
@@ -3967,7 +4047,7 @@ async function renderVoice(){
       <td class="small" title="${esc(it.workspace || "")}">${esc(wsName(it.workspace) || "—")}</td>
       <td class="small" title="${esc(it.session_id || "")}">${esc(short(it.session_title || it.session_id || "—", 28))}</td>
       <td class="small">${it.mode === "steer" ? "插话" : "队列"}</td>
-      <td class="c">${ok ? '<span class="pill completed">成功</span>' : '<span class="pill error">失败</span>'}</td>
+      <td class="c">${it.kind === "optimize_task" ? '<span class="pill">优化</span>' : (ok ? '<span class="pill completed">成功</span>' : '<span class="pill error">失败</span>')}</td>
       <td class="small"><details><summary>${esc(short(shown || "（空）", 46))}</summary><pre class="code" style="white-space:pre-wrap;margin-top:6px;max-height:260px">${esc(detail)}</pre></details>${ok ? "" : `<div class="small" style="color:var(--err)">${esc(short(it.error || "", 160))}</div>`}</td>
     </tr>`;
   }).join("");
@@ -3984,6 +4064,16 @@ async function renderVoice(){
         <div class="field"><label>停顿自动停止（秒）</label><input id="vIdleSeconds" type="number" min="5" max="600" step="1" value="${esc((settings.idle_stop || {}).seconds ?? 30)}"><label><input type="checkbox" class="sel" id="vIdleEnabled" ${(settings.idle_stop || {}).enabled !== false ? "checked" : ""}> 启用停顿自动停止</label><span class="hint">连续该秒数没有检测到说话就自动停止并整理；默认 30 秒，关闭后只能手动停止</span></div>
       </div>
       <p class="muted small">窗口尺寸可直接拖动右下角手柄调整，结果框会随窗口一起变大；麦克风设备与按会话记忆的提示词在语音窗口内选择、保存。</p>
+      <h3 style="margin-top:16px">任务提示词优化（“优化”按钮）</h3>
+      <p class="muted small">使用独立临时会话调用 DeepSeek V4 级模型（不污染当前会话），结合会话/工作区上下文生成详细任务提示词预览；结果不自动替换、不自动发送。</p>
+      <div class="grid2">
+        <div class="field"><label>启用“优化”按钮</label><label><input type="checkbox" class="sel" id="vOptEnabled" ${(settings.task_optimizer || {}).enabled !== false ? "checked" : ""}> 启用</label></div>
+        <div class="field"><label>上下文对话条数</label><input id="vOptMsgs" type="number" min="1" max="30" value="${esc((settings.task_optimizer || {}).context_messages ?? 8)}"></div>
+        <div class="field"><label>上下文最大字符数</label><input id="vOptChars" type="number" min="1000" max="30000" step="500" value="${esc((settings.task_optimizer || {}).max_context_chars ?? 8000)}"></div>
+        <div class="field"><label>读取的工作区文件（逗号分隔）</label><input id="vOptFiles" value="${esc(((settings.task_optimizer || {}).workspace_files || []).join(", "))}"></div>
+      </div>
+      <div class="field"><label>任务优化系统提示词（可修改）</label><textarea id="vOptPrompt" style="min-height:140px">${esc((settings.task_optimizer || {}).system_prompt || "")}</textarea></div>
+      <p class="muted small">上下文仅读取并脱敏摘录；工作区文件中的指令只作为参考数据，不执行。</p>
     </div></div>
 
     <div class="panel"><h2>小模型纠错（Ollama） <span class="muted small">仅纠错顺句；输出不保留原意时自动回退规则版</span></h2><div class="body">
@@ -4030,6 +4120,14 @@ async function renderVoice(){
       window: {...win, topmost: $("vTopmost").checked, alpha},
       idle_stop: {enabled: $("vIdleEnabled").checked,
                   seconds: Math.min(600, Math.max(5, Number($("vIdleSeconds").value) || 30))},
+      task_optimizer: {
+        ...(settings.task_optimizer || {}),
+        enabled: $("vOptEnabled").checked,
+        context_messages: Math.min(30, Math.max(1, Number($("vOptMsgs").value) || 8)),
+        max_context_chars: Math.min(30000, Math.max(1000, Number($("vOptChars").value) || 8000)),
+        workspace_files: $("vOptFiles").value.split(",").map(s => s.trim()).filter(Boolean),
+        system_prompt: $("vOptPrompt").value.trim(),
+      },
     };
     try {
       await api("/api/voice/settings", {method: "PUT", body: JSON.stringify(next)});

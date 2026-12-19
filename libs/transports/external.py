@@ -90,7 +90,9 @@ class WebClient:
         self._reader_task: asyncio.Task | None = None
 
     async def rpc(self, method: str, args: dict, timeout: float | None = None) -> dict:
-        """Call one DSH Web RPC; ``timeout`` overrides the default budget."""
+        """Call one DSH Web RPC. ``timeout`` overrides the default budget
+        (seconds) for operations that legitimately take long, such as
+        session creation with plugin mounting."""
         url = f"{self.credentials.origin}/api/{method}"
         headers = {
             "cookie": self.credentials.cookie,
@@ -108,11 +110,15 @@ class WebClient:
         try:
             async with httpx.AsyncClient(timeout=budget, **http_options(self.credentials.origin)) as client:
                 response = await client.post(url, headers=headers, json=body)
-        except httpx.TimeoutException:
+        except httpx.TimeoutException as error:
             raise RuntimeError(
-                "DSH Web {}: timeout after {:g}s (server may still be executing)".format(method, budget)) from None
+                "DSH Web {}: 请求超时（{:g}s）；DSH 侧可能仍在执行，请稍后检查会话/任务列表（{}）".format(
+                    method, budget, type(error).__name__)
+            ) from None
         except httpx.HTTPError as error:
-            raise RuntimeError("DSH Web {}: network error {}: {}".format(method, type(error).__name__, error)) from error
+            raise RuntimeError(
+                "DSH Web {}: 网络错误 {}: {}".format(method, type(error).__name__, error)
+            ) from error
         if response.status_code >= 400:
             raise RuntimeError(f"DSH Web {method}: HTTP {response.status_code}")
         data = response.json()
@@ -334,8 +340,8 @@ class ExternalSessions:
         elif cwd:
             request["cwd"] = cwd
         try:
-            result = await client.rpc("session/create", {"request": request},
-                                      timeout=float(os.environ.get("DSH_WEB_CREATE_TIMEOUT", "180")))
+            create_timeout = float(os.environ.get("DSH_WEB_CREATE_TIMEOUT", "180"))
+            result = await client.rpc("session/create", {"request": request}, timeout=create_timeout)
         except Exception as error:  # noqa: BLE001
             raise RuntimeError("Web API session/create failed: {}".format(error)) from error
         # result contains the created session identity
@@ -971,6 +977,56 @@ class ExternalSessions:
                 ) from error
             raise
         return value if isinstance(value, dict) else {"results": value}
+
+    async def voice_optimize_task(self, system_prompt: str, user_prompt: str,
+                                  web_url: str = "") -> dict:
+        """Run a one-off task-prompt optimization in an isolated, archived DSH session.
+
+        The current conversation is never used as the execution target. A temporary
+        read-only session is created in an empty temp directory, prompted once,
+        waited to completion, archived, and its temp directory removed.
+        """
+        import shutil
+        import tempfile
+        import time as _time
+
+        tmp = Path(tempfile.mkdtemp(prefix="dsh-voice-opt-"))
+        agent = None
+        started = _time.time()
+        try:
+            agent = await self.create(
+                (web_url or "").strip() or self._default_web_url(),
+                cwd=str(tmp),
+                name="DSH 语音优化（临时）",
+                permission="read-only",
+            )
+            session_id = agent["id"]
+            await self.web_send(session_id, str(system_prompt) + "\n\n" + str(user_prompt), "queue")
+            settled = await self.manager.wait(session_id, 240)
+            answer = str(settled.get("answer") or "").strip()
+            outcome = settled.get("wait_outcome")
+            status = settled.get("status")
+            if not answer and outcome != "settled":
+                raise RuntimeError("任务优化会话未在 240 秒内完成（{} / {}）".format(outcome, status))
+            return {
+                "answer": answer,
+                "optimizer_session_id": session_id,
+                "wait_outcome": outcome,
+                "status": status,
+                "model": settled.get("model") or "",
+                "provider": settled.get("provider") or "",
+                "seconds": round(_time.time() - started, 1),
+            }
+        finally:
+            if agent is not None:
+                try:
+                    await self.web_archive(agent["id"], True, stop_activity=True)
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                shutil.rmtree(tmp, ignore_errors=True)
+            except Exception:  # noqa: BLE001
+                pass
 
     async def web_send(self, session_id: str, task: str, mode: str = "queue",
                        web_url: str = "", images: list[dict] | None = None,

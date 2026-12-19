@@ -218,3 +218,13 @@ python -B tests/live_v2_acceptance.py --transport http
 - `voice_input` 已运行/已打开时**完全静默**，不再弹 toast；仅失败时通知。
 - 托盘点击激活：从托盘进程枚举该 pid 的可见窗口，用 `ShowWindow(SW_RESTORE)`/`BringWindowToTop`/`SetWindowPos`/`SetForegroundWindow`+ALT 键；同时向语音进程发命名事件。
 - 语音进程收到事件后调用 `VoiceWindow.reveal_to_front()`：**临时置顶 1.5 秒**（再按 `top_var` 恢复），`AttachThreadInput` 连接前台线程 + ALT 键 + `SetForegroundWindow` + `SetFocus`，实测未置顶窗口被其他程序覆盖时托盘点击后**前台 pid 变为语音进程**（activated=True）。
+
+
+### 任务提示词优化（2.0.15 维护要点）
+
+- `libs/core/voice.py`：新增 `DEFAULT_TASK_OPTIMIZER_PROMPT`、`task_optimizer` 设置（enabled/system_prompt/context_messages/max_context_chars/workspace_files）；`collect_workspace_context()`（仅读取 cwd 顶层列表 + 白名单文件，脱敏 api key/token/password/sk-，总字符上限）；`build_task_optimizer_messages()`（会话元数据 + 最近 N 条历史 + 工作区摘录 + 原话/整理/附加要求）；`parse_task_optimizer_output()`（去 ``` JSON、失败回退 raw）。
+- `libs/transports/external.py`：`voice_optimize_task(system_prompt, user_prompt, web_url="")`：`tempfile.mkdtemp` 空目录 → `create(permission="read-only", name="DSH 语音优化（临时）")` → `web_send(..., "queue")` → `manager.wait(240)` → `web_archive(True, stop_activity=True)` + `shutil.rmtree`；返回 answer/session/model/provider/seconds。注意该调用会阻塞面板共享事件循环 20–60s（创建会话 30–50s），目前可接受，后续可改为后台 job。
+- `libs/ui/panel_app.py`：`POST /api/voice/optimize-task`（校验内容、读取会话/历史/上下文、拼消息、调用上面的方法、解析、写 history+log、返回 final_prompt/parsed/model/provider/context）；语音页新增任务优化配置与历史展示（kind=optimize_task 显示“优化”）。
+- `libs/ui/voice_client.py`：`optimize_btn`（位于 reopt 左侧，琥珀色）；`optimize_task()` 设置 `_busy_stage="optimize_task"`、POST 超时 300s；`_on_optimized_task()` 动态把只读 `optimized_prompt_view` 加到 result_card 末尾，显示“优化后的任务提示词（预览）”，不改原话/整理；`_update_action_buttons` 按 `task_optimizer.enabled` 控制显隐；`_sync_window_from_disk` 实时同步开关；日志 `optimize_task`。
+- 面板配置：`task_optimizer`（enabled/context_messages/max_context_chars/workspace_files/system_prompt）；保存时展开原有 settings；密码/密钥脱敏规则见 voice.py `_safe_context_text`。
+- 回归：临时通道实测 `{"final_prompt":"TEST_OK"}`，22.6s；UI 假 API 实测预览创建且原话/整理未变；面板 JS 测试通过。
