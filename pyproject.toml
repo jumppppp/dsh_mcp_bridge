@@ -26,4 +26,4 @@ build-backend = "setuptools.build_meta"
 include = ["libs", "libs.*"]
 
 [tool.setuptools.package-data]
-libs = ["resources/skills/*/SKILL.md"]
+libs = ["resources/skills/*/SKILL.md", "ui/icons/*.svg"]

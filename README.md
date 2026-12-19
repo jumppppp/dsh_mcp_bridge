@@ -65,7 +65,7 @@ DSH MCP Bridge 通过 DSH 自带的 Web RPC 完成上述事情，对外只暴露
 | 自检 | 环境诊断（Python、DSH、端口、权限） |
 | 日志 | 运行日志查看 |
 | 系统托盘 | 状态（MCP / DSH Web / 活动任务）、打开面板、语音输入、语音窗口置顶、按状态只显示启动或停止 MCP、退出全部程序（MCP+面板+语音，保留 DSH Web 任务） |
-| 语音输入窗口 | 独立桌面小窗（PySide6，深色半透明圆角，可拖动；置顶在托盘右键设置）：选工作区/会话、队列/插话、小模型纠错开关、麦克风设备、附加提示词；实时音量波形；DSH 官方语音识别；原话与整理双版本预览后发送；转写/整理显示进度与耗时 |
+| 语音输入窗口 | 独立桌面小窗（PySide6，深色半透明圆角，可拖动）：选工作区/会话（会话按更新时间倒序，不同工作区用不同颜色）、队列/插话、小模型纠错开关、麦克风设备、附加提示词；实时音量波形；DSH 官方语音识别；原话与整理双版本预览后发送；转写/整理显示进度与耗时；多次说话结果累积追加，点“清空”才清除；5 秒没说话自动停止；右上角可置顶，点“—”缩成悬浮球（单击说话/停止，双击展开） |
 
 ### 3.2 MCP 工具
 
@@ -94,9 +94,13 @@ DSH MCP Bridge 通过 DSH 自带的 Web RPC 完成上述事情，对外只暴露
 
 ![打包/备份](docs/screenshots/backup.png)
 
-**语音输入窗口（PySide6 浮窗）**
+**语音输入窗口（PySide6 浮窗，含叠加结果与清空/发送）**
 
 ![语音输入](docs/screenshots/voice-window.png)
+
+![语音悬浮球](docs/screenshots/voice-ball.png)
+
+**语音输入设置页**：面板新增「语音输入」页，可配置全局提示词、模式、识别语言、小模型/Ollama、窗口透明度/置顶，并查看 `data/state/voice.log`。
 
 **工作区：默认权限/预设/模型/思考强度**
 
@@ -297,7 +301,7 @@ Browser    ──HTTP────────▶ Control panel  :8765 ──┼�
 
 **Panel pages**: overview, tasks, Web sessions, prompt generator, memos, preamble, call log, backup/restore, services, MCP, workspaces, callbacks, self-check, logs.
 
-**Desktop tray & voice input (Windows)**: tray shows MCP / DSH Web status, opens the panel, starts/stops MCP services and launches the voice window. The PySide6 voice window is draggable and dark translucent (always-on-top toggle lives in the tray menu); pick workspace/session, queue or steer mode, optional local-model correction, microphone device and prompt; live level waveform; DSH built-in speech-to-text with progress; preview original + cleaned text before sending.
+**Desktop tray & voice input (Windows)**: tray shows MCP / DSH Web status, opens the panel, starts/stops MCP services and launches the voice window. The PySide6 voice window is draggable and dark translucent; pick workspace/session (sessions sorted by update time, colored by workspace), queue or steer mode, optional local-model correction, microphone device and prompt; live level waveform; DSH built-in speech-to-text with progress; preview original + cleaned text before sending. Results accumulate across recordings until you press Clear; 5 s of silence stops recording automatically; pin on the window and minimize to a floating orb (click to talk/stop, double-click to reopen).
 
 **MCP tools**: `dsh_session` (incl. `path` — file path lookup only), `dsh_task`, `dsh_message`, `dsh_runtime`, `dsh_event`, `dsh_workspace` — each routed by `action`.
 
@@ -320,6 +324,8 @@ Browser    ──HTTP────────▶ Control panel  :8765 ──┼�
 **Voice input window**
 
 ![Voice input](docs/screenshots/voice-window.png)
+
+**Voice settings page**: configure global prompt, mode, language, local LLM/Ollama, window opacity/topmost and inspect `data/state/voice.log`.
 
 **Workspaces**
 

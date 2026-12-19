@@ -259,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     _write_pid("tray.pid", os.getpid())
 
-    state = {"value": snapshot(), "icon": None, "op": "", "topmost": _topmost_from_disk()}
+    state = {"value": snapshot(), "icon": None, "op": ""}
     stop = threading.Event()
 
     def notify(message: str, title: str = "DSH MCP Bridge") -> None:
@@ -291,17 +291,6 @@ def main(argv: list[str] | None = None) -> int:
                 notify("语音输入窗口已在运行")
         except Exception as error:  # noqa: BLE001
             notify("打开语音窗口失败：" + str(error)[:100])
-
-    def toggle_topmost(_icon=None, _item=None) -> None:
-        data = _voice_settings()
-        win = dict(data.get("window") or {})
-        target = not bool(win.get("topmost", True))
-        win["topmost"] = target
-        data["window"] = win
-        _save_voice_settings(data)
-        state["topmost"] = target
-        refresh_menu()
-        notify("语音窗口置顶：" + ("开启" if target else "关闭"))
 
     def _run_mcp(action: str) -> None:
         if state["op"]:
@@ -418,10 +407,7 @@ def main(argv: list[str] | None = None) -> int:
             MenuItem(panel_text, None, enabled=False),
             Menu.SEPARATOR,
             MenuItem("打开控制面板", open_panel, default=True),
-            MenuItem("语音输入…", voice_input),
-            MenuItem("语音窗口置顶", toggle_topmost,
-                     checked=lambda _item: bool(state["topmost"])),
-            Menu.SEPARATOR,
+            MenuItem("语音输入…", voice_input),            Menu.SEPARATOR,
             mcp_item,
         ]
         if mcp_online and snap["active"] > 0 and not op:
@@ -437,7 +423,6 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 snap = snapshot()
                 state["value"] = snap
-                state["topmost"] = _topmost_from_disk()
                 icon.title = (
                     ("MCP 运行中" if snap["mcp"] else "MCP 已停止")
                     + " · DSH Web " + ("运行中" if snap["web"] else "未运行"))

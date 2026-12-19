@@ -63,6 +63,36 @@ def settings_path() -> Path:
     return _state_dir() / "voice-settings.json"
 
 
+def log_path() -> Path:
+    return _state_dir() / "voice.log"
+
+
+def voice_log(event: str, **fields) -> None:
+    """Append one JSON line to data/state/voice.log (never raises into callers)."""
+    try:
+        path = log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if path.stat().st_size > 2_000_000:
+                path.replace(path.with_suffix(".log.1"))
+        except OSError:
+            pass
+        record = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "event": event}
+        record.update(fields)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def read_log_lines(limit: int = 120) -> list[str]:
+    try:
+        lines = log_path().read_text(encoding="utf-8", errors="replace").splitlines()
+        return lines[-max(1, min(2000, int(limit))):]
+    except OSError:
+        return []
+
+
 def _merge(defaults, value):
     if isinstance(defaults, dict) and isinstance(value, dict):
         out = dict(defaults)
@@ -248,11 +278,25 @@ def _content_coverage(before: str, after: str) -> float:
     return sum(min(count, b.get(ch, 0)) for ch, count in a.items()) / total
 
 
+def _missing_chars(before: str, after: str) -> str:
+    a, b = _meaningful_counter(before), _meaningful_counter(after)
+    missing = []
+    for ch, count in a.items():
+        for _ in range(max(0, count - b.get(ch, 0))):
+            missing.append(ch)
+    return "".join(missing)[:60]
+
+
 def ollama_correct(text: str, terms: list[str], cfg: dict, timeout: float = 90.0) -> dict:
-    """Ask a local Ollama model to ONLY fix ASR/filler errors. Returns {text, model, error}."""
+    """Ask a local Ollama model to ONLY fix ASR/filler errors. Returns {text, model, error}.
+
+    Output is validated against the rule-cleaned input; if it drops meaningful
+    characters it gets one corrective retry. Every attempt is logged to voice.log.
+    """
     base_url = str(cfg.get("base_url") or "http://127.0.0.1:11434").rstrip("/")
     model, models, err = pick_model(cfg)
     if not model:
+        voice_log("llm_skip", reason=err or "no ollama model available", models=models[:10])
         return {"text": "", "model": "", "error": err or "no ollama model available"}
     glossary = "、".join(terms[:80]) if terms else "（无）"
     system = (
@@ -260,34 +304,56 @@ def ollama_correct(text: str, terms: list[str], cfg: dict, timeout: float = 90.0
         "2) 按词表修正专有名词和同音错字；3) 补合理标点。必须保留原意、全部事实和原始表达，"
         "不要改写句子、不概括、不续写、不删有效信息（如‘帮我看看’这类有意义的短语必须保留）；只删除明确的口头禅。只输出整理后的文本，不要解释。"
     )
-    user = ("示例：\n原文：嗯那个我我想让这个 ke up 项目的 time 目录啊，就是那个呃，帮我看看有没有什么问题是吧。\n"
-            "整理：我想让这个 KeepUp 项目的 time 目录，帮我看看有没有什么问题。\n\n"
-            "【词表】" + glossary + "\n【转写原文】\n" + text + "\n【只输出纠正后的文本】")
+    base_user = ("示例：\n原文：嗯那个我我想让这个 ke up 项目的 time 目录啊，就是那个呃，帮我看看有没有什么问题是吧。\n"
+                 "整理：我想让这个 KeepUp 项目的 time 目录，帮我看看有没有什么问题。\n\n"
+                 "【词表】" + glossary + "\n【转写原文】\n" + text + "\n【只输出纠正后的文本】")
     started = time.time()
-    try:
-        with httpx.Client(timeout=httpx.Timeout(timeout, connect=3.0), trust_env=False) as client:
-            response = client.post(base_url + "/api/chat", json={
-                "model": model, "stream": False,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                "options": {"temperature": 0, "num_predict": max(64, min(2048, len(text) * 2 + 64))},
-            })
-            response.raise_for_status()
-            data = response.json()
-        output = str(((data.get("message") or {}).get("content")) or "").strip()
-        output = re.sub(r"^[\s\"'“”‘’]+|[\s\"'“”‘’]+$", "", output)
-        if not output:
-            return {"text": "", "model": model, "error": "model returned empty output", "seconds": round(time.time() - started, 1)}
-        ratio = len(output) / max(1, len(text))
-        coverage = _content_coverage(text, output)
-        if (ratio < 0.55 or ratio > 1.6 or coverage < 0.9
-                or re.search(r"^(好的|当然|以下是|纠错后)", output)):
-            return {"text": "", "model": model,
-                    "error": "model output rejected (coverage {:.2f})".format(coverage),
-                    "seconds": round(time.time() - started, 1)}
-        return {"text": output, "model": model, "error": "", "seconds": round(time.time() - started, 1)}
-    except Exception as error:  # noqa: BLE001
-        return {"text": "", "model": model, "error": "{}: {}".format(type(error).__name__, str(error)[:120]),
-                "seconds": round(time.time() - started, 1)}
+    last_error = ""
+    for attempt in (1, 2):
+        attempt_started = time.time()
+        user = base_user
+        if attempt == 2:
+            missing = _missing_chars(text, rejected_output) if "rejected_output" in locals() else ""
+            user = (base_user + "\n【重要】上次输出删除了有效内容"
+                    + ("（丢失字符：" + missing + "）" if missing else "")
+                    + "或改写了原句。必须完整保留所有实义字词和表达，只允许删除口头禅/改错字/补标点。")
+        try:
+            with httpx.Client(timeout=httpx.Timeout(timeout, connect=3.0), trust_env=False) as client:
+                response = client.post(base_url + "/api/chat", json={
+                    "model": model, "stream": False,
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                    "options": {"temperature": 0, "num_predict": max(64, min(2048, len(text) * 2 + 64))},
+                })
+                response.raise_for_status()
+                data = response.json()
+            output = str(((data.get("message") or {}).get("content")) or "").strip()
+            output = re.sub(r"^[\s\"'“”‘’]+|[\s\"'“”‘’]+$", "", output)
+            seconds = round(time.time() - attempt_started, 1)
+            if not output:
+                last_error = "model returned empty output"
+                voice_log("llm_attempt", model=model, attempt=attempt, seconds=seconds,
+                          error=last_error, input_chars=len(text))
+                break
+            ratio = len(output) / max(1, len(text))
+            coverage = _content_coverage(text, output)
+            missing = _missing_chars(text, output)
+            bad_prefix = bool(re.search(r"^(好的|当然|以下是|纠错后)", output))
+            ok = not (ratio < 0.55 or ratio > 1.6 or coverage < 0.9 or bad_prefix)
+            voice_log("llm_attempt", model=model, attempt=attempt, seconds=seconds, ok=ok,
+                      coverage=round(coverage, 2), ratio=round(ratio, 2), missing=missing[:40],
+                      input_chars=len(text), output_preview=output[:180],
+                      error="" if ok else "model output rejected (coverage {:.2f})".format(coverage))
+            if ok:
+                return {"text": output, "model": model, "error": "", "seconds": round(time.time() - started, 1)}
+            rejected_output = output
+            last_error = "model output rejected (coverage {:.2f})".format(coverage)
+        except Exception as error:  # noqa: BLE001
+            last_error = "{}: {}".format(type(error).__name__, str(error)[:120])
+            voice_log("llm_attempt", model=model, attempt=attempt, seconds=round(time.time() - attempt_started, 1),
+                      ok=False, error=last_error, input_chars=len(text))
+            break
+    return {"text": "", "model": model, "error": last_error or "model output rejected",
+            "seconds": round(time.time() - started, 1)}
 
 
 def optimize(text: str, cwd: str = "", use_llm: bool = True, settings: dict | None = None) -> dict:
@@ -301,7 +367,10 @@ def optimize(text: str, cwd: str = "", use_llm: bool = True, settings: dict | No
     cleaned, corrections = apply_glossary(cleaned0, terms)
     result = {"original": original, "cleaned": cleaned, "optimized": cleaned,
               "corrections": corrections, "terms": len(terms), "llm_used": False, "llm_error": "", "llm_model": ""}
+    started = time.time()
     if not use_llm or not cfg.get("enabled", True):
+        voice_log("optimize", llm=False, input_chars=len(original), cleaned_chars=len(cleaned),
+                  corrections=len(corrections), seconds=round(time.time() - started, 2))
         return result
     llm = ollama_correct(cleaned, terms, cfg)
     if llm.get("text"):
@@ -314,6 +383,10 @@ def optimize(text: str, cwd: str = "", use_llm: bool = True, settings: dict | No
         result["llm_model"] = llm.get("model", "")
     else:
         result["llm_error"] = llm.get("error", "")
+    voice_log("optimize", llm=True, llm_used=result["llm_used"], llm_model=result.get("llm_model", ""),
+              llm_error=result["llm_error"], input_chars=len(original), cleaned_chars=len(result["cleaned"]),
+              optimized_chars=len(result["optimized"]), corrections=len(result["corrections"]),
+              seconds=round(time.time() - started, 2), original_preview=original[:160])
     return result
 
 

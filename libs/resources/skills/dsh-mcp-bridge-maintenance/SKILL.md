@@ -110,11 +110,20 @@ python -B tests/live_v2_acceptance.py --transport http
 - 工具面：`dsh_session(action="path")`；description 与返回 `note` 都声明“只返回路径；操作会话文件须以生产环境为准、先备份/建回滚预案”。
 - 回归：`tests/test_session_path.py`（隔离临时 DSH_HOME，5 用例）；`tests/run_acceptance.py` 已包含。
 
-## 语音输入客户端与托盘（2.0.3+）
+## 语音输入客户端与托盘（2.0.4+）
 
-- `libs/ui/tray_app.py`：pystray+Pillow，菜单分组：三行状态（MCP/DSH Web/面板+活动任务）、打开面板、语音输入、语音窗口置顶（checkable）、**单个状态化 MCP 项**（停止/启动/正在…禁用）、活动任务时的强制停止、退出全部程序（确认后强制停 MCP、关语音/面板）。`ensure_tray()` 由面板 main 自动拉起；`DSH_NO_TRAY=1` 关闭；面板写 `state/panel.pid` 供退出全部使用。
-- `libs/ui/voice_client.py`：**PySide6** 深色半透明圆角浮窗（无边框、可拖动、透明度滑块；置顶由托盘控制并每 1.5s 同步）。sounddevice 16k 录音 + 能量 VAD 分段；**实时音量波形**（RMS 非线性映射、录音时动态律动、静音 3s 提示检查麦克风）；选项内可选麦克风设备与提示词（目标/计划字段已移除）。
-- 转写流水线：Recorder 的 segment 直接入 `seg_queue`（不经 Qt 事件排队），停止时 `recorder.stop()` 后放 `("stop", None)` 哨兵；worker 逐段转写（60s 超时），发送 `transcribing`/`partial`/`transcribed` 进度事件，界面显示段数、已用秒数与不确定进度条，避免“一直转写”卡死。
-- `libs/core/voice.py`：规则去口水词 + 项目名/目录名词表纠错（短语模糊）+ 可选 Ollama 仅纠错（gemma3:latest 实测可用 + few-shot；coverage≥0.9 否则回退；LLM 后再次应用词表）。`build_message` 顺序【附加要求】【原话】【整理】。设置 `state/voice-settings.json`（全局/按会话提示词、窗口 topmost/alpha/geometry/options_open、input_device、llm）。
-- 面板 API：`/api/voice/catalog|transcribe|optimize|send|settings`；`/api/voice/send` 复用 `external.web_send` 权限守卫。
-- 回归：`tests/test_voice_core.py`；麦克风/托盘/PySide6 渲染/Ollama 属真实桌面项需人工验收（隔离面板与隐藏实例已验 API、会话加载、转写/整理链路）。
+- `libs/ui/tray_app.py`：pystray+Pillow 托盘（菜单项不支持 `icon=` 参数，勿传）；菜单：状态三行（MCP/DSH Web/面板+活动任务）、打开面板、语音输入、**单个按状态变化的 MCP 项**（运行→停止 / 停止→启动 / 操作中禁用）、有活动任务时的强制停止、退出全部程序（确认后 `/api/http/stop force:true` → 关语音进程 → 关 `panel.pid` → 退出；不动 DSH Web 原生任务）。无单独“退出托盘”；无置顶项（置顶已回到语音窗口）。
+- `libs/ui/voice_client.py`（PySide6）：深色半透明圆角窗（无阴影 effect），可拖动；右上角 **置顶**、**— 缩小为悬浮球**、×；底部透明度滑块、**清空**、发送。
+  - 悬浮球 `FloatingBall`/`BallButton`：无边框置顶圆形按钮 + SVG 图标（`libs/ui/icons/mic|stop|hourglass.svg`）；单击 `_ball_activated`（空闲开始录音/录音停止/忙时恢复窗口），双击或右键打开主窗口，可拖动并保存 `window.ball_pos`；转写/整理完成自动恢复主窗口。
+  - 结果累积：`_orig_base/_opt_base` 在每次开始录音时抓取当前文本，partial/transcribed/optimized 均用 `_combine` 在旧文本后换行追加；`clear_results` 清空并隐藏结果卡。
+  - 5 秒自动停：`_tick` 中 `now - _last_loud >= IDLE_STOP_SECONDS` → `stop_recording()`；`_auto_note` 用于提示与空结果文案。
+  - 会话排序/配色：`_session_ts` 解析 updated_at（毫秒/秒/ISO）降序；`_WS_PALETTE` 按排序后的 cwd 依次分配颜色；下拉项 `ForegroundRole` + 当前项 QSS `color`，同 cwd 同色。QComboBox 当前项不读取 item foreground，需改样式表。
+  - 折叠/展开：`_relayout()` 先 `layout.activate()`/`card.layout().activate()` 再按 `sizeHint().height()` `setFixedHeight`（否则收起后窗口残留空白/错位）。
+  - SVG 图标：`QIcon(libs/ui/icons/*.svg)`（Material mic/stop/hourglass 路径，白色 fill）。
+  - 转写流水线：Recorder 的 segment 直接入 `seg_queue`（不经 Qt 信号排队），停止时 `recorder.stop()`（同步刷尾段）后放 `("stop", None)` 哨兵；worker 逐段 `/api/voice/transcribe`（60s 超时），发 `transcribing/partial/transcribed`；未知总段数时用不确定进度条 + 段数/秒数；优化阶段同理显示“整理中 + 已用秒数”。
+  - 日志：`_client_log()` 追加 JSON 行到 `data/state/voice.log`（source=client；transcribe_client/optimize_client/send_client）；`voice.py` 追加 llm_attempt/optimize/transcribe/send（服务端）。
+- `libs/core/voice.py`：规则去口水词 + 词表纠错 + 可选 Ollama（默认 `gemma3:latest`；few-shot 提示词 + 一次纠错重试：coverage<0.9 或 ratio 越界时把缺失实义字符反馈给模型重试；仍失败回退规则版）；每次尝试记录 `llm_attempt`（coverage/missing/output_preview/error/seconds）；`voice_log()` / `read_log_lines()` 写读 `state/voice.log`。
+- `libs/ui/panel_app.py`：新增 `GET /api/voice/log?lines=`；transcribe/send 路由写服务端日志；前端新增“语音输入”导航/视图 `renderVoice()`（设置表单 + 日志面板），`skipAutoRender` 包含 voice 防刷新覆盖输入；设置保存走 `PUT /api/voice/settings`（完整 settings，merge 默认值）。
+- 面板启动写 `state/panel.pid`，退出时只在内容等于自身 pid 时删除；供托盘“退出全部程序”关闭面板。
+- 回归：`tests/test_voice_core.py`（8）；面板 `panel_test.py`/`app_test.py`（含 JS 审计）；真实窗口/托盘/麦克风需人工验收。
+- 已知坑：PySide6 `paintEvent` 里复杂自定义绘制曾崩溃，现麦克风/悬浮球改用 SVG+QSS、波形用 `fillRect`；QGraphicsDropShadowEffect 目前禁用（避免半透明窗口问题）。

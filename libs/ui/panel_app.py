@@ -1731,11 +1731,13 @@ def create_app(service: BridgeService | None = None) -> Flask:
     @app.get("/api/voice/settings")
     def voice_settings_get() -> Response:
         from ..core import voice
+
         return jsonify(voice.load_settings())
 
     @app.put("/api/voice/settings")
     def voice_settings_put() -> Response:
         from ..core import voice
+
         payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             return _json_error("invalid settings body")
@@ -1747,6 +1749,7 @@ def create_app(service: BridgeService | None = None) -> Flask:
     @app.post("/api/voice/optimize")
     def voice_optimize_route() -> Response:
         from ..core import voice
+
         payload = request.get_json(silent=True) or {}
         text = str(payload.get("text") or "")
         if not text.strip():
@@ -1765,21 +1768,43 @@ def create_app(service: BridgeService | None = None) -> Flask:
 
     @app.post("/api/voice/transcribe")
     def voice_transcribe_route() -> Response:
+        from ..core import voice
+
         payload = request.get_json(silent=True) or {}
         audio = str(payload.get("audio_base64") or "")
         if not audio:
             return _json_error("audio_base64 required")
+        started = time.time()
         try:
             value = service.call(manager().external.web_speech_transcribe(
                 audio, str(payload.get("provider_id") or ""),
                 str(payload.get("language") or "auto")), timeout=200)
         except Exception as error:  # noqa: BLE001
+            voice.voice_log("transcribe", ok=False, seconds=round(time.time() - started, 2),
+                            audio_b64_chars=len(audio), error=str(error)[:240])
             return _json_error(str(error)[:240], 502)
+        text = str((value or {}).get("text") or "")
+        voice.voice_log("transcribe", ok=bool(text.strip()), seconds=round(time.time() - started, 2),
+                        audio_b64_chars=len(audio), inference_seconds=(value or {}).get("inferenceSeconds"),
+                        audio_seconds=(value or {}).get("audioSeconds"), text_chars=len(text),
+                        text_preview=text[:160])
         return jsonify(value)
+
+    @app.get("/api/voice/log")
+    def voice_log_route() -> Response:
+        from ..core import voice
+
+        try:
+            lines = int(request.args.get("lines", "120"))
+        except ValueError:
+            lines = 120
+        return jsonify({"path": str(voice.log_path()), "exists": voice.log_path().is_file(),
+                        "lines": voice.read_log_lines(lines)})
 
     @app.post("/api/voice/send")
     def voice_send_route() -> Response:
         from ..core import voice
+
         payload = request.get_json(silent=True) or {}
         sid = str(payload.get("session_id") or "").strip()
         mode = str(payload.get("mode") or "queue")
@@ -1797,6 +1822,12 @@ def create_app(service: BridgeService | None = None) -> Flask:
         except Exception as error:  # noqa: BLE001
             return _json_error(str(error)[:240], 502)
         _record_call("voice_send", sid, {"mode": mode, "chars": len(message)})
+        try:
+            voice.voice_log("send", ok=True, session_id=sid, mode=mode, chars=len(message),
+                            originals=len(str(payload.get("original") or "")),
+                            optimized=len(str(payload.get("optimized") or "")))
+        except Exception:  # noqa: BLE001
+            pass
         return jsonify({"accepted": True, "status": value.get("status"), "mode": mode,
                         "execution_confirmed": False})
 
@@ -2129,6 +2160,7 @@ PANEL_HTML = r"""<!DOCTYPE html>
       <button data-view="overview" class="active"><span class="ico">◈</span>总览</button>
       <button data-view="agents"><span class="ico">▤</span>任务</button>
       <button data-view="web"><span class="ico">⌂</span>Web 会话</button>
+      <button data-view="voice"><span class="ico">◉</span>语音输入</button>
       <button data-view="prompt"><span class="ico">✎</span>生成提示词</button>
       <button data-view="memos"><span class="ico">✉</span>备忘录</button>
       <button data-view="preamble"><span class="ico">⚑</span>前置提示词</button>
@@ -2323,7 +2355,7 @@ function setView(next){
   view = next;
   try { localStorage.setItem("dsh_panel_view", next); } catch(e) { if(e.name === "StaleView") return; }
   document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("active", b.dataset.view === next));
-  const titles = {overview:"总览", agents:"任务", web:"Web 会话", prompt:"生成提示词", calls:"调用记录", memos:"备忘录", preamble:"前置提示词",
+  const titles = {overview:"总览", agents:"任务", web:"Web 会话", voice:"语音输入", prompt:"生成提示词", calls:"调用记录", memos:"备忘录", preamble:"前置提示词",
                   backup:"打包/备份", service:"服务管理", mcp:"MCP", workspaces:"工作区", callbacks:"回调", health:"自检", logs:"日志"};
   $("viewTitle").textContent = titles[next] || next;
   location.hash = "#/" + next;
@@ -2362,7 +2394,7 @@ function hasFocusInView(){
             ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName));
 }
 function skipAutoRender(){
-  if(view === "prompt" || view === "memos" || view === "preamble" || view === "workspaces") return true;  // form views
+  if(view === "prompt" || view === "memos" || view === "preamble" || view === "workspaces" || view === "voice") return true;  // form views
   if(hasFocusInView()) return true;         // user is typing / interacting
   return false;
 }
@@ -2386,6 +2418,7 @@ async function renderCurrent(generation){
     if(view === "overview") await renderOverview();
     else if(view === "agents") await renderAgents();
     else if(view === "web") await renderWebSessions();
+    else if(view === "voice") await renderVoice();
     else if(view === "prompt") await renderPrompt();
     else if(view === "calls") await renderCalls();
     else if(view === "memos") await renderMemos();
@@ -3818,6 +3851,58 @@ async function toggleCallback(name){
   }
 }
 
+async function renderVoice(){
+  if(view !== "voice") return;
+  const [settings, log] = await Promise.all([
+    api("/api/voice/settings"),
+    api("/api/voice/log?lines=150").catch(() => ({lines: []})),
+  ]);
+  const llm = settings.llm || {}, win = settings.window || {};
+  const language = settings.language || "auto";
+  const langOptions = [["auto", "自动"], ["zh", "中文"], ["en", "English"], ["yue", "粤语"], ["ja", "日本語"], ["ko", "한국어"]]
+    .map(([v, n]) => `<option value="${v}" ${language === v ? "selected" : ""}>${n}</option>`).join("");
+  const logText = (log.lines || []).length ? log.lines.join("\n") : "（暂无语音日志：完成一次录音转写/整理后这里会出现记录）";
+  $("view").innerHTML = `
+    <div class="panel"><h2>语音输入设置 <span class="muted small">写入 data/state/voice-settings.json；提示词/模型下次打开语音窗口生效，置顶/透明度实时同步</span></h2><div class="body">
+      <div class="field"><label>全局附加提示词（放在消息最前）</label><textarea id="vGlobalPrompt" style="min-height:76px">${esc(settings.global_prompt || "")}</textarea></div>
+      <div class="grid2">
+        <div class="field"><label>默认发送模式</label><select id="vMode">
+          <option value="queue" ${settings.mode === "queue" ? "selected" : ""}>队列（排队）</option>
+          <option value="steer" ${settings.mode === "steer" ? "selected" : ""}>插话（steer）</option></select></div>
+        <div class="field"><label>识别语言</label><select id="vLanguage">${langOptions}</select></div>
+        <div class="field"><label>小模型纠错（Ollama）</label><label><input type="checkbox" id="vLlmEnabled" ${llm.enabled !== false ? "checked" : ""}> 启用小模型纠错</label><span class="hint">仅纠错顺句；输出不保留原意时自动回退规则版</span></div>
+        <div class="field"><label>小模型名称（留空自动选择）</label><input id="vLlmModel" value="${esc(llm.model || "")}" placeholder="例如 gemma3:latest"></div>
+        <div class="field"><label>首选模型列表（逗号分隔）</label><input id="vLlmPreferred" value="${esc((llm.preferred || []).join(", "))}"></div>
+        <div class="field"><label>Ollama 地址</label><input id="vLlmBase" value="${esc(llm.base_url || "http://127.0.0.1:11434")}"></div>
+        <div class="field"><label>窗口透明度（0.45–1.0）</label><input id="vAlpha" type="number" min="0.45" max="1" step="0.01" value="${esc(win.alpha ?? 0.94)}"></div>
+        <div class="field"><label>语音窗口置顶</label><label><input type="checkbox" id="vTopmost" ${win.topmost !== false ? "checked" : ""}> 窗口始终置顶</label></div>
+      </div>
+      <div class="row"><button class="primary" id="vSaveVoice">保存语音设置</button><button id="vRefreshVoice">刷新</button><span class="muted small" id="vVoiceStatus"></span></div>
+      <p class="muted small">macOS/Windows 麦克风设备与按会话记忆的提示词在语音窗口内选择、保存；这里保存全局默认与模型配置。</p>
+    </div></div>
+    <div class="panel log-panel"><h2>语音日志 <span class="muted small">${esc(log.path || "")}</span></h2><div class="body"><div class="log">${esc(logText)}</div></div></div>`;
+  $("vSaveVoice").onclick = async () => {
+    const alpha = Math.min(1, Math.max(0.45, Number($("vAlpha").value) || 0.94));
+    const preferred = $("vLlmPreferred").value.split(",").map(s => s.trim()).filter(Boolean);
+    const next = {
+      ...settings,
+      global_prompt: $("vGlobalPrompt").value.trim(),
+      mode: $("vMode").value,
+      language: $("vLanguage").value,
+      llm: {...llm, enabled: $("vLlmEnabled").checked, model: $("vLlmModel").value.trim(),
+            preferred, base_url: $("vLlmBase").value.trim() || "http://127.0.0.1:11434"},
+      window: {...win, topmost: $("vTopmost").checked, alpha},
+    };
+    try {
+      await api("/api/voice/settings", {method: "PUT", body: JSON.stringify(next)});
+      toast("语音设置已保存");
+      await renderVoice();
+      if($("vVoiceStatus")) $("vVoiceStatus").textContent = "已保存";
+    } catch(error) { if(error.name === "StaleView") return; toast("保存失败：" + error.message, true); }
+  };
+  $("vRefreshVoice").onclick = () => renderVoice();
+}
+
 async function renderHealth(){
   if(view !== "health") return;
   const data = await api("/api/health");
@@ -4650,7 +4735,7 @@ def main(argv: list[str] | None = None) -> int:
             from .tray_app import ensure_tray
             ensure_tray()
         except Exception as error:  # noqa: BLE001
-            print(f"tray start failed (panel continues): {error}", flush=True)
+            print(f"托盘启动失败（不影响面板）: {error}", flush=True)
 
     app = create_app(service)
     print(f"DSH MCP Bridge 控制台: http://{args.host}:{args.port}", flush=True)
