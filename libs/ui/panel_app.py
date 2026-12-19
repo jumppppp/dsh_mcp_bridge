@@ -3980,6 +3980,7 @@ async function renderVoice(){
         <div class="field"><label>识别语言</label><select id="vLanguage">${langOptions}</select></div>
         <div class="field"><label>窗口透明度（0.45–1.0）</label><input id="vAlpha" type="number" min="0.45" max="1" step="0.01" value="${esc(win.alpha ?? 0.94)}"></div>
         <div class="field"><label>语音窗口置顶</label><label><input type="checkbox" class="sel" id="vTopmost" ${win.topmost !== false ? "checked" : ""}> 窗口始终置顶</label></div>
+        <div class="field"><label>停顿自动停止（秒）</label><input id="vIdleSeconds" type="number" min="5" max="600" step="1" value="${esc((settings.idle_stop || {}).seconds ?? 30)}"><label><input type="checkbox" class="sel" id="vIdleEnabled" ${(settings.idle_stop || {}).enabled !== false ? "checked" : ""}> 启用停顿自动停止</label><span class="hint">连续该秒数没有检测到说话就自动停止并整理；默认 30 秒，关闭后只能手动停止</span></div>
       </div>
       <p class="muted small">窗口尺寸可直接拖动右下角手柄调整，结果框会随窗口一起变大；麦克风设备与按会话记忆的提示词在语音窗口内选择、保存。</p>
     </div></div>
@@ -4026,6 +4027,8 @@ async function renderVoice(){
             preferred, base_url: $("vLlmBase").value.trim() || "http://127.0.0.1:11434",
             system_prompt: $("vLlmSystemPrompt").value.trim(), examples: $("vLlmExamples").value.trim()},
       window: {...win, topmost: $("vTopmost").checked, alpha},
+      idle_stop: {enabled: $("vIdleEnabled").checked,
+                  seconds: Math.min(600, Math.max(5, Number($("vIdleSeconds").value) || 30))},
     };
     try {
       await api("/api/voice/settings", {method: "PUT", body: JSON.stringify(next)});

@@ -47,7 +47,7 @@ CARD_BG = "17, 22, 31"
 MUTED = "#8794A7"
 TEXT = "#E7EDF6"
 
-IDLE_STOP_SECONDS = 5.0
+IDLE_STOP_SECONDS = 30.0
 _ICON_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
 _WS_PALETTE = ("#60A5FA", "#34D399", "#A78BFA", "#FBBF24", "#22D3EE",
                "#F472B6", "#A3E635", "#FB923C", "#2DD4BF", "#FB7185")
@@ -260,64 +260,140 @@ class MicButton(QPushButton):
 
 
 class LevelBars(QWidget):
-    def __init__(self, parent=None):
+    """Scrolling level history (default 50 samples = ~5 s at 10 Hz) or a compact bar set."""
+
+    def __init__(self, parent=None, bars: int = 50):
         super().__init__(parent)
-        self.setFixedSize(96, 24)
-        self.level = 0.0
+        self.bars_count = max(4, int(bars))
+        self.samples = collections.deque(maxlen=self.bars_count)
         self.active = False
+        self.setMinimumHeight(24)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def reset(self) -> None:
+        self.samples.clear()
+        self.update()
+
+    def set_active(self, active: bool) -> None:
+        self.active = bool(active)
+        self.update()
 
     def set_level(self, rms: int, active: bool) -> None:
-        import math
-        raw = max(0.0, min(1.0, (max(0, rms) - 80) / 1800.0))
-        target = math.sqrt(raw)
-        self.level = self.level * 0.50 + target * 0.50 if active else 0.0
-        self.active = active
+        raw = max(0.0, min(1.0, (max(0, int(rms)) - 80) / 1800.0))
+        self.samples.append(math.sqrt(raw) if active else 0.0)
+        self.active = bool(active)
         self.update()
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        bars = 9
-        gap = 3.0
-        width = (self.width() - gap * (bars - 1)) / bars
-        base = QColor(248, 113, 113, 230) if self.active else QColor(96, 165, 250, 150)
-        for i in range(bars):
-            wave = 0.30 + 0.70 * (1.0 - abs((i - bars // 2) / (bars / 2.0)))
-            idle = (0.10 + 0.05 * math.sin(time.time() * 5.0 + i * 0.9)) if self.active else 0.0
-            height = 5.0 + (self.height() - 7.0) * (self.level * wave + idle)
-            height = max(5.0, min(float(self.height()), height))
-            x = i * (width + gap)
-            y = (self.height() - height) / 2.0
-            p.fillRect(QRectF(x, y, width, height), base)
+        count = self.bars_count
+        height = float(self.height())
+        step = float(self.width()) / count
+        bar_w = max(1.5, step * 0.62)
+        start = count - len(self.samples)
+        color = QColor(248, 113, 113, 235) if self.active else QColor(96, 165, 250, 155)
+        now = time.time()
+        for i in range(count):
+            sample_index = i - start
+            if 0 <= sample_index < len(self.samples):
+                level = self.samples[sample_index]
+                bar_h = 4.0 + (height - 6.0) * level
+                if self.active and level < 0.10:
+                    bar_h = 5.0 + 2.0 * math.sin(now * 5.0 + i * 0.7)
+            else:
+                bar_h = 4.0
+            bar_h = max(4.0, min(height, bar_h))
+            x = i * step + (step - bar_w) / 2.0
+            y = (height - bar_h) / 2.0
+            p.fillRect(QRectF(x, y, bar_w, bar_h), color)
         p.end()
 
 
-def _label(text: str, color: str = MUTED, size: int = 11, bold: bool = False) -> QLabel:
-    widget = QLabel(text)
-    widget.setStyleSheet("color:{}; font-size:{}px; font-weight:{}; background:transparent;".format(
-        color, size, "600" if bold else "400"))
-    return widget
+class FloatingBall(QWidget):
+    """Compact always-on-top mini bar (small box with mic + live level history)."""
 
-
-class BallButton(QPushButton):
-    activated = Signal()
-    restored = Signal()
-    moved = Signal()
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFixedSize(58, 58)
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
-        self.setIconSize(QSize(26, 26))
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    def __init__(self, owner):
+        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+                         | Qt.WindowType.WindowStaysOnTopHint
+                         | Qt.WindowType.NoDropShadowWindowHint)
+        self.owner = owner
+        self.state = "idle"
         self._press_global = None
         self._press_pos = None
         self._dragging = False
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.card = QFrame()
+        self.card.setObjectName("ballcard")
+        self.card.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout = QHBoxLayout(self.card)
+        layout.setContentsMargins(10, 7, 12, 7)
+        layout.setSpacing(8)
+        self.icon_label = QLabel()
+        self.icon_label.setFixedSize(28, 28)
+        self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.icon_label.setStyleSheet("background:transparent; border:none;")
+        self.icon_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.bars = LevelBars(self, bars=16)
+        self.bars.setFixedSize(92, 22)
+        self.bars.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.bars.setStyleSheet("background:transparent; border:none;")
+        layout.addWidget(self.icon_label)
+        layout.addWidget(self.bars)
+        outer.addWidget(self.card)
+        self.setFixedSize(158, 56)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.set_state("idle")
+
+    def set_state(self, mode: str) -> None:
+        self.state = mode
+        if mode == "recording":
+            background, border, icon = "rgba(127,29,29,245)", "#EF4444", "mic"
+            tip = "正在聆听 · 点击停止并整理\n右键菜单 · 双击打开窗口"
+        elif mode == "busy":
+            background, border, icon = "rgba(51,65,85,245)", "#64748B", "hourglass"
+            tip = "转写/整理中 · 整理完成后悬浮条保持显示\n右键菜单 · 双击打开窗口"
+        elif mode == "done":
+            background, border, icon = "rgba(20,83,45,245)", "#22C55E", "mic"
+            tip = "整理完成 · 双击打开查看 · 单击继续说话"
+        else:
+            background, border, icon = "rgba(29,78,216,245)", "#60A5FA", "mic"
+            tip = "点击开始说话 · 拖动移动 · 双击打开窗口"
+        self.card.setStyleSheet(
+            "#ballcard {{ background:{}; border:1px solid {}; border-radius:18px; }}".format(background, border))
+        self.icon_label.setPixmap(_icon(icon).pixmap(QSize(26, 26)))
+        self.setToolTip(tip)
+        self.bars.set_active(mode == "recording")
+
+    def set_level(self, rms: int, active: bool) -> None:
+        if self.state == "done":
+            self.set_state("recording" if active else "idle")
+        self.bars.set_level(rms, active)
+
+    def reset_levels(self) -> None:
+        self.bars.reset()
+
+    def _menu(self, global_pos) -> None:
+        menu = QMenu(self)
+        open_action = menu.addAction("打开主窗口")
+        clear_action = menu.addAction("清空结果")
+        menu.addSeparator()
+        quit_action = menu.addAction("退出语音输入")
+        chosen = menu.exec(global_pos)
+        if chosen is open_action:
+            self.owner.restore_from_ball()
+        elif chosen is clear_action:
+            self.owner.clear_results()
+            self.owner.restore_from_ball()
+        elif chosen is quit_action:
+            self.owner.close()
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._press_global = event.globalPosition().toPoint()
-            self._press_pos = self.window().frameGeometry().topLeft()
+            self._press_pos = self.frameGeometry().topLeft()
             self._dragging = False
             event.accept()
             return
@@ -330,7 +406,7 @@ class BallButton(QPushButton):
                 self._dragging = True
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
             if self._dragging:
-                self.window().move(self._press_pos + delta)
+                self.move(self._press_pos + delta)
             event.accept()
             return
         super().mouseMoveEvent(event)
@@ -342,9 +418,9 @@ class BallButton(QPushButton):
             self._dragging = False
             self.setCursor(Qt.CursorShape.OpenHandCursor)
             if was_drag:
-                self.moved.emit()
+                self.owner._ball_moved()
             else:
-                self.activated.emit()
+                self.owner._ball_activated()
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -352,60 +428,21 @@ class BallButton(QPushButton):
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._press_global = None
-            self.restored.emit()
+            self._dragging = False
+            self.owner.restore_from_ball()
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
 
+    def contextMenuEvent(self, event) -> None:
+        self._menu(event.globalPos())
 
-class FloatingBall(QWidget):
-    """Compact always-on-top orb shown when the voice window is minimized."""
 
-    def __init__(self, owner):
-        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
-                         | Qt.WindowType.WindowStaysOnTopHint
-                         | Qt.WindowType.NoDropShadowWindowHint)
-        self.owner = owner
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(3, 3, 3, 3)
-        self.button = BallButton()
-        layout.addWidget(self.button)
-        self.button.activated.connect(owner._ball_activated)
-        self.button.restored.connect(owner.restore_from_ball)
-        self.button.moved.connect(owner._ball_moved)
-        self.button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.button.customContextMenuRequested.connect(self._menu)
-        self.set_state("idle")
-
-    def set_state(self, mode: str) -> None:
-        if mode == "recording":
-            color, hover, icon, tip = "#DC2626", "#B91C1C", "stop", "正在聆听 · 点击停止并整理\n双击打开窗口"
-        elif mode == "busy":
-            color, hover, icon, tip = "#475569", "#334155", "hourglass", "转写/整理中 · 点击打开窗口"
-        else:
-            color, hover, icon, tip = "#2563EB", "#1D4ED8", "mic", "点击开始说话 · 双击打开窗口"
-        self.button.setIcon(_icon(icon))
-        self.button.setToolTip(tip)
-        self.button.setStyleSheet(
-            "QPushButton {{ background-color: {}; border: 2px solid rgba(255,255,255,0.55);"
-            " border-radius: 29px; padding: 0px; }}"
-            "QPushButton:hover {{ background-color: {}; }}".format(color, hover))
-
-    def _menu(self, pos) -> None:
-        menu = QMenu(self)
-        open_action = menu.addAction("打开主窗口")
-        clear_action = menu.addAction("清空结果")
-        menu.addSeparator()
-        quit_action = menu.addAction("退出语音输入")
-        chosen = menu.exec(self.button.mapToGlobal(pos))
-        if chosen is open_action:
-            self.button.restored.emit()
-        elif chosen is clear_action:
-            self.owner.clear_results()
-            self.owner.restore_from_ball()
-        elif chosen is quit_action:
-            self.owner.close()
+def _label(text: str, color: str = MUTED, size: int = 11, bold: bool = False) -> QLabel:
+    widget = QLabel(text)
+    widget.setStyleSheet("color:{}; font-size:{}px; font-weight:{}; background:transparent;".format(
+        color, size, "600" if bold else "400"))
+    return widget
 
 
 class VoiceWindow(QWidget):
@@ -438,6 +475,12 @@ class VoiceWindow(QWidget):
         self._opt_base = ""
         self._auto_note = False
         self._global_prompt_dirty = False
+        idle = self.settings.get("idle_stop") or {}
+        self.idle_stop_enabled = bool(idle.get("enabled", True))
+        try:
+            self.idle_stop_seconds = max(5.0, min(600.0, float(idle.get("seconds", 30))))
+        except (TypeError, ValueError):
+            self.idle_stop_seconds = 30.0
         self._ws_colors: dict[str, str] = {}
         self._build_ui()
         self._events.connect(self._on_event)
@@ -499,6 +542,14 @@ class VoiceWindow(QWidget):
                 if getattr(self, "_user_sized", False):
                     win["size"] = "{}x{}".format(self.width(), self.height())
             payload["window"] = win
+            fresh_idle = fresh.get("idle_stop")
+            if isinstance(fresh_idle, dict):
+                payload["idle_stop"] = fresh_idle
+                self.idle_stop_enabled = bool(fresh_idle.get("enabled", self.idle_stop_enabled))
+                try:
+                    self.idle_stop_seconds = max(5.0, min(600.0, float(fresh_idle.get("seconds", self.idle_stop_seconds))))
+                except (TypeError, ValueError):
+                    pass
         try:
             api("/api/voice/settings", "PUT", payload)
             self._global_prompt_dirty = False
@@ -509,6 +560,12 @@ class VoiceWindow(QWidget):
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.set_always_on_top(self.top_var)
+        idle = self.settings.get("idle_stop") or {}
+        self.idle_stop_enabled = bool(idle.get("enabled", True))
+        try:
+            self.idle_stop_seconds = max(5.0, min(600.0, float(idle.get("seconds", 30))))
+        except (TypeError, ValueError):
+            self.idle_stop_seconds = 30.0
         win = self.settings.get("window") or {}
         alpha = float(win.get("alpha", 0.94))
         self.alpha_slider.setValue(int(round(alpha * 100)))
@@ -543,11 +600,19 @@ class VoiceWindow(QWidget):
         except Exception:  # noqa: BLE001
             pass
         self.updateGeometry()
+        result_visible = self.result_card.isVisible()
+        self.setMinimumWidth(440)
+        self.setMinimumHeight(560 if result_visible else 320)
+        if result_visible and self.height() < 560:
+            self._auto_resize = True
+            self.resize(max(self.width(), 440), 560)
+            self._last_auto_size = QSize(self.width(), self.height())
+            self._auto_resize = False
         if getattr(self, "_user_sized", False):
             return
         hint = self.sizeHint()
         width = max(452, self.width() if self.isVisible() else 452)
-        height = max(220, int(hint.height()))
+        height = max(320 if not result_visible else 560, int(hint.height()))
         self._auto_resize = True
         self.resize(width, height)
         self._last_auto_size = QSize(width, height)
@@ -629,7 +694,7 @@ class VoiceWindow(QWidget):
         self.min_btn = QPushButton("—")
         self.min_btn.setFixedSize(24, 24)
         self.min_btn.setCursor(Qt.PointingHandCursor)
-        self.min_btn.setToolTip("缩小为悬浮球（点击球说话）")
+        self.min_btn.setToolTip("缩小为悬浮小条（显示实时音量；点击说话，双击展开）")
         self.min_btn.setStyleSheet("QPushButton { color:" + MUTED + "; background:transparent; border:none; font-size:14px; }"
                                    "QPushButton:hover { color:#93C5FD; }")
         self.min_btn.clicked.connect(self.minimize_to_ball)
@@ -747,11 +812,11 @@ class VoiceWindow(QWidget):
         info_col.setSpacing(3)
         self.state_label = _label("点击麦克风开始说话", TEXT, 15, True)
         self.hint_label = _label("停顿自动分段 · 再点一次停止", MUTED, 11)
-        self.bars = LevelBars()
+        self.bars = LevelBars(bars=50)
+        self.bars.setFixedHeight(30)
         bar_row = QHBoxLayout()
         bar_row.setSpacing(6)
-        bar_row.addWidget(self.bars)
-        bar_row.addStretch(1)
+        bar_row.addWidget(self.bars, 1)
         info_col.addWidget(self.state_label)
         info_col.addLayout(bar_row)
         info_col.addWidget(self.hint_label)
@@ -846,7 +911,7 @@ class VoiceWindow(QWidget):
         layout.addLayout(foot)
 
         self.setStyleSheet(self._global_css())
-        self.setMinimumSize(400, 300)
+        self.setMinimumSize(440, 320)
         self.resize(452, 500)
         self.send_btn.setEnabled(False)
 
@@ -896,6 +961,12 @@ class VoiceWindow(QWidget):
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
+        idle = (data or {}).get("idle_stop") or {}
+        self.idle_stop_enabled = bool(idle.get("enabled", self.idle_stop_enabled))
+        try:
+            self.idle_stop_seconds = max(5.0, min(600.0, float(idle.get("seconds", self.idle_stop_seconds))))
+        except (TypeError, ValueError):
+            pass
         language = str((data or {}).get("language") or "")
         if language and language != getattr(self, "language", ""):
             self.language = language
@@ -934,7 +1005,7 @@ class VoiceWindow(QWidget):
         win["geometry"] = "+{}+{}".format(self.x(), self.y())
         if getattr(self, "_user_sized", False):
             win["size"] = "{}x{}".format(self.width(), self.height())
-        if hasattr(self, "ball"):
+        if hasattr(self, "ball") and getattr(self, "_ball_moved_by_user", False):
             win["ball_pos"] = "+{}+{}".format(self.ball.x(), self.ball.y())
         self._save_settings()
 
@@ -1114,20 +1185,23 @@ class VoiceWindow(QWidget):
             mode = "busy"
         else:
             mode = "idle"
+        if not self.isVisible() and self.ball.state == "done" and mode == "idle":
+            return
         self.ball.set_state(mode)
 
     def minimize_to_ball(self) -> None:
         self._remember_window()
-        win = self.settings.get("window") or {}
-        position = str(win.get("ball_pos") or "")
-        if position:
-            try:
-                bx, by = position.split("+")[-2:]
-                self.ball.move(int(bx), int(by))
-            except Exception:  # noqa: BLE001
-                self.ball.move(self.x() + self.width() - 76, self.y() + 10)
-        else:
-            self.ball.move(self.x() + self.width() - 76, self.y() + 10)
+        screen = self.screen() or QApplication.primaryScreen()
+        area = screen.availableGeometry() if screen is not None else None
+        bw, bh = self.ball.width(), self.ball.height()
+        x = self.x() + self.width() - bw - 8
+        y = self.y() + 12
+        if area is not None:
+            x = max(area.left(), min(x, area.right() - bw + 1))
+            y = max(area.top(), min(y, area.bottom() - bh + 1))
+        self.ball._press_global = None
+        self._ball_moved_by_user = False
+        self.ball.move(x, y)
         self._sync_ball()
         self.hide()
         self.ball.show()
@@ -1149,6 +1223,7 @@ class VoiceWindow(QWidget):
             self.start_recording()
 
     def _ball_moved(self) -> None:
+        self._ball_moved_by_user = True
         win = self.settings.setdefault("window", {})
         win["ball_pos"] = "+{}+{}".format(self.ball.x(), self.ball.y())
         self._save_settings()
@@ -1216,14 +1291,16 @@ class VoiceWindow(QWidget):
             m, s = divmod(int(now - self._started_at), 60)
             self.state_label.setText("正在聆听  {:02d}:{:02d}".format(m, s))
             self.dot.setStyleSheet("color:#EF4444; font-size:10px; background:transparent;")
-            if now - self._last_loud >= IDLE_STOP_SECONDS:
+            if self.idle_stop_enabled and now - self._last_loud >= self.idle_stop_seconds:
                 self._auto_note = True
                 self.stop_recording()
                 return
             if now - self._started_at > 3 and now - self._last_loud > 3:
-                self._flash("未检测到声音，请检查麦克风设备（5 秒后自动停止）", True)
+                tail = "（{} 秒后自动停止）".format(int(self.idle_stop_seconds)) if self.idle_stop_enabled else "（不会自动停止）"
+                self._flash("未检测到声音，请检查麦克风设备" + tail, True)
             elif now - self._last_loud < 1.0:
-                self._flash("正在接收声音 · 已捕获 {} 段 · 停顿 5 秒自动停止".format(self._seg_total))
+                tail = "停顿 {} 秒自动停止".format(int(self.idle_stop_seconds)) if self.idle_stop_enabled else "需手动停止"
+                self._flash("正在接收声音 · 已捕获 {} 段 · {}".format(self._seg_total, tail))
         elif self.mic.mode == "busy" and self._busy_start:
             elapsed = int(now - self._busy_start)
             if self._busy_stage == "transcribe":
@@ -1245,6 +1322,8 @@ class VoiceWindow(QWidget):
             if rms > 420:
                 self._last_loud = time.time()
             self.bars.set_level(rms, self.recording)
+            if hasattr(self, "ball"):
+                self.ball.set_level(rms, self.recording)
         elif kind == "segment_queued":
             self._seg_total += 1
         elif kind == "devices":
@@ -1284,8 +1363,6 @@ class VoiceWindow(QWidget):
             self.mic.set_mode("idle")
             self._sync_ball()
             self.send_btn.setEnabled(bool(self.original_edit.toPlainText().strip() or self.optimized_edit.toPlainText().strip()))
-            if not self.isVisible():
-                self.restore_from_ball()
         elif kind == "sent":
             self._flash(str(payload))
             self.state_label.setText("已发送")
@@ -1333,9 +1410,17 @@ class VoiceWindow(QWidget):
         self._started_at = time.time()
         self.progress.setVisible(False)
         self.mic.set_mode("recording")
+        _client_log("record_start", hidden=not self.isVisible(), device=self._selected_device(),
+                    idle_stop_enabled=self.idle_stop_enabled, idle_stop_seconds=int(self.idle_stop_seconds))
         self.state_label.setText("正在聆听  00:00")
         self.dot.setStyleSheet("color:#EF4444; font-size:10px; background:transparent;")
-        self._flash("正在接收声音 · 停顿 5 秒自动停止 · 再点一次停止并整理")
+        self.bars.reset()
+        if hasattr(self, "ball"):
+            self.ball.reset_levels()
+        if self.idle_stop_enabled:
+            self._flash("正在接收声音 · 停顿 {} 秒自动停止 · 再点一次停止并整理".format(int(self.idle_stop_seconds)))
+        else:
+            self._flash("正在接收声音 · 再点一次停止并整理（已关闭停顿自动停止）")
         self._sync_ball()
         threading.Thread(target=self._transcribe_worker, daemon=True).start()
 
@@ -1351,15 +1436,17 @@ class VoiceWindow(QWidget):
             pass
         self.recorder = None
         self.seg_queue.put(("stop", None))
-        self.bars.set_level(0, False)
+        self.bars.set_active(False)
         self.mic.set_mode("busy")
         self._busy_start = time.time()
         self._busy_stage = "transcribe"
         self.progress.setVisible(True)
         self.state_label.setText("转写中…")
+        _client_log("record_stop", auto=bool(self._auto_note), segments=self._seg_total,
+                    hidden=not self.isVisible())
         if self._auto_note:
-            self._flash("5 秒未检测到说话，已自动停止 · 正在转写剩余 {} 段…".format(
-                max(0, self._seg_total - self._seg_done)))
+            self._flash("{} 秒未检测到说话，已自动停止 · 正在转写剩余 {} 段…".format(
+                int(self.idle_stop_seconds), max(0, self._seg_total - self._seg_done)))
         else:
             self._flash("正在转写剩余 {} 段…".format(max(0, self._seg_total - self._seg_done)))
         self._sync_ball()
@@ -1427,15 +1514,13 @@ class VoiceWindow(QWidget):
             if errors:
                 self._flash("转写失败：" + str(errors[0])[:120], True)
             elif self._auto_note:
-                self._flash("5 秒内未检测到语音，已自动停止", True)
+                self._flash("{} 秒内未检测到语音，已自动停止".format(int(self.idle_stop_seconds)), True)
             else:
                 self._flash("没有识别到语音内容，请重试", True)
             self.state_label.setText("未识别到新内容" if combined_original.strip() else "未识别到内容")
             self.progress.setVisible(False)
             self.mic.set_mode("idle")
             self._sync_ball()
-            if not self.isVisible():
-                self.restore_from_ball()
             return
         self._busy_start = time.time()
         self._optimize_start = time.time()
@@ -1490,7 +1575,8 @@ class VoiceWindow(QWidget):
         self._sync_ball()
         self.send_btn.setEnabled(True)
         if not self.isVisible():
-            self.restore_from_ball()
+            # Keep the mini bar visible after finishing; never auto-restore (looked like a flash-quit).
+            self.ball.set_state("done")
 
     def _set_results(self, original: str, optimized: str) -> None:
         self.original_edit.setPlainText(original)
@@ -1547,6 +1633,14 @@ def _pid_path():
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        import faulthandler
+        from ..core.platform import locations
+        crash_file = open(locations().state / "voice-crash.log", "a", encoding="utf-8", buffering=1)
+        faulthandler.enable(file=crash_file, all_threads=True)
+    except Exception:  # noqa: BLE001
+        crash_file = None
+    _client_log("startup", pid=os.getpid())
     pid_file = _pid_path()
     try:
         if pid_file is not None:

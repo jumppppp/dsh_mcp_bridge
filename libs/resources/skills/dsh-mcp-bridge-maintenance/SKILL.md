@@ -138,3 +138,15 @@ python -B tests/live_v2_acceptance.py --transport http
 - `libs/ui/panel_app.py`：新增 `/api/voice/history`、`/api/voice/llm/models`、`/api/voice/llm/test`；`renderVoice()` 重写（`.field/.grid2/.row/button.primary` 与全站一致；checkbox 加 `class="sel"` 与其它页一致；模型下拉/刷新/测试/提示词/示例/历史表/日志）。
 - 实测候选模型（2026-12-19）：gemma3:latest 最佳（0.4–11s，70–78 tok/s，示例通过）；`openbmb-minicpm-llama3-v-2_5` 输出“那”不可用；`gemma-4-abliterated`/`deepseek-r1-abliterated:8b` 返回空内容；`qwen3-vl:4b` 思考型 content 空。默认仍用 gemma3:latest。
 - 发送 502 根因：`workspace_path` 判定 `D:\PROJ1234` 覆盖桥接 data/state；已按现有 external 会话放行 protected-overlap（保留根目录/允许列表检查）。客户端 `api()` 现区分 `HTTPError` 并读取 JSON `error` 正文，不再误报“面板未运行”。
+
+### 语音窗口 2.0.6 追加（维护要点）
+
+- `LevelBars(parent=None, bars=50)` 改为历史队列（`collections.deque`）：每次 `set_level` 追加一个归一化样本；`paintEvent` 用 `fillRect` 画 N 根柱，最新在右；主窗口 `LevelBars(bars=50)` 约 5 秒；`set_active(False)` 保留历史不重置。
+- `FloatingBall` 重写为 158×56 小条（QFrame#ballcard + mic QLabel pixmap + `LevelBars(bars=16)`，子控件 `WA_TransparentForMouseEvents`，由父 widget 处理点击/拖动/双击/右键）。`set_state`: idle 蓝 / recording 红但图标仍是 mic / busy 灰+hourglass / done 绿+mic；`set_level(rms, active)` 更新 bars；不再存在 `BallButton`。
+- `_on_event("level")` 同时更新主窗口与 `ball.set_level`。
+- 隐藏时完成结果：`_on_optimized` 不再 `restore_from_ball()`；若隐藏则 `ball.set_state("done")`；`_sync_ball` 在 hidden+done+idle 时保持 done 不被覆盖。空结果/错误也不再自动展开。
+- 最小化位置：`minimize_to_ball()` 按 `self.x()+self.width()-bw-8, self.y()+12` 并用 `screen().availableGeometry()` 裁剪；不再读取可能为 `+0+0` 的旧 `ball_pos`；只有用户拖动小条（`_ball_moved` 设 `_ball_moved_by_user=True`）时才写 `window.ball_pos`。
+- `_relayout()`：`result_card.isVisible()` 时 `setMinimumHeight(560)` 并强制至少 560，否则 `setMinimumHeight(320)`；`setMinimumWidth(440)`；有结果时 `resize(...,560)` 防挤。`resizeEvent` 在非自动 resize 且尺寸改变时置 `_user_sized`。
+- 停顿自动停止：`voice.py DEFAULT_SETTINGS["idle_stop"]={"enabled": True, "seconds": 30}`；面板页 `vIdleEnabled`（class=sel）/`vIdleSeconds`（5–600）；客户端 `idle_stop_enabled/idle_stop_seconds` 从 settings 读取并在 `_sync_window_from_disk` 实时刷新；`_tick` 用 `now-_last_loud >= idle_stop_seconds`，所有提示文案动态显示秒数；`_save_settings` 合并保存时保留 fresh `idle_stop`。
+- 崩溃/诊断日志：`main()` 启用 `faulthandler` 写 `data/state/voice-crash.log`；`_client_log("startup"/"record_start"/"record_stop"/"transcribe_client"/"optimize_client"/"send_client")` 写 `voice.log`。悬浮条不自动展开主窗口是为了消除“像闪退”的体验：整理完成后保留绿色小条，双击才展开。
+- 回归注意：`tests/test_voice_core.py`、面板/JS 测试通过；本轮 UI/麦克风行为已在真实平台脚本验证（最小化位置、录音/停止、隐藏完成保留小条、最小 440×560 钳制）。
