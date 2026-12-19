@@ -191,6 +191,12 @@ class ColorComboBox(QComboBox):
                 limit = max(6, int(available * 0.70 / self.ROW_HEIGHT))
                 self.setMaxVisibleItems(min(limit, max(1, self.count())))
                 limit_height = max(180, int(available * 0.70))
+                try:
+                    self.view().setVerticalScrollBarPolicy(
+                        Qt.ScrollBarPolicy.ScrollBarAlwaysOn if self.count() > limit
+                        else Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+                except Exception:  # noqa: BLE001
+                    pass
         except Exception:  # noqa: BLE001
             pass
         super().showPopup()
@@ -227,9 +233,9 @@ class WorkspaceItemDelegate(QStyledItemDelegate):
         if opt.state & QStyle.StateFlag.State_Selected:
             painter.save()
             # subtle pale-yellow tint over the dark list; text stays normal
-            painter.fillRect(option.rect, QColor(253, 230, 138, 58))
+            painter.fillRect(option.rect, QColor("#C9B458"))
             painter.setFont(opt.font)
-            painter.setPen(QColor("#E7EDF6"))
+            painter.setPen(QColor("#F8FAFC"))
             text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
             rect = option.rect.adjusted(10, 0, -8, 0)
             metrics = painter.fontMetrics()
@@ -1020,8 +1026,18 @@ class VoiceWindow(QWidget):
         QComboBox::drop-down { border: none; width: 20px; }
         QComboBox QAbstractItemView {
             background: #0F1622; color: #E7EDF6; border: 1px solid #243043;
-            selection-background-color: rgba(253, 230, 138, 56); outline: none; font-size: 13px;
+            selection-background-color: #C9B458; outline: none; font-size: 13px;
         }
+        QComboBox QAbstractItemView QScrollBar:vertical {
+            width: 10px; background: #0F1622; margin: 2px 2px 2px 0; border-radius: 5px;
+        }
+        QComboBox QAbstractItemView QScrollBar::handle:vertical {
+            background: #60A5FA; min-height: 28px; border-radius: 5px;
+        }
+        QComboBox QAbstractItemView QScrollBar::add-line:vertical,
+        QComboBox QAbstractItemView QScrollBar::sub-line:vertical { height: 0px; }
+        QComboBox QAbstractItemView QScrollBar::add-page:vertical,
+        QComboBox QAbstractItemView QScrollBar::sub-page:vertical { background: transparent; }
         QPlainTextEdit { padding: 5px 7px; }
         QScrollBar:vertical { background: transparent; width: 8px; }
         QScrollBar::handle:vertical { background: #334155; border-radius: 4px; min-height: 16px; }
