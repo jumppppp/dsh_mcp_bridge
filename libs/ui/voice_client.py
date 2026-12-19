@@ -1,13 +1,8 @@
-"""Floating voice-input client for DSH MCP Bridge (Tkinter + sounddevice + DSH speech engine).
+"""Floating voice-input client for DSH MCP Bridge — PySide6 modern UI.
 
-Features:
-- always-on-top toggle, adjustable window opacity, compact draggable window
-- target session picker grouped by workspace
-- send mode: queue (队列) / steer (插话)
-- optional 目标 / 计划 fields (included as message fields)
-- per-session prompt memory + global default prompt
-- continuous listening: VAD segments audio, DSH speech/transcribe per <=120s WAV segment
-- stop -> rule/glossary/Ollama cleanup preview (original + cleaned) -> user edits -> send
+Dark translucent rounded card, compact draggable frameless window, circular mic
+button with level bars, segmented queue/steer control, collapsible options
+(goal / plan / prompt), original + cleaned result editors, preview before send.
 """
 
 from __future__ import annotations
@@ -17,6 +12,7 @@ import base64
 import collections
 import io
 import json
+import math
 import os
 import queue
 import sys
@@ -26,17 +22,25 @@ import urllib.request
 import wave
 from urllib.error import URLError
 
-import tkinter as tk
-from tkinter import messagebox, ttk
+from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, Signal, QObject
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen, QBrush
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFrame,
+                               QGraphicsDropShadowEffect, QHBoxLayout, QLabel,
+                               QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+                               QSlider, QSizePolicy, QVBoxLayout, QWidget)
 
 BASE = "http://127.0.0.1:" + os.environ.get("DSH_PANEL_PORT", "8765")
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 SAMPLE_RATE = 16000
-CHUNK_BYTES = 3200          # 0.1 s @ 16k mono PCM16
-RMS_THRESHOLD = 320         # speech gate
-SILENCE_CHUNKS = 12         # 1.2 s silence closes one segment
-MAX_SEGMENT_SECONDS = 100   # DSH limit is 120 s; keep margin
+CHUNK_BYTES = 3200
+RMS_THRESHOLD = 320
+SILENCE_CHUNKS = 12
+MAX_SEGMENT_SECONDS = 100
+
+CARD_BG = "17, 22, 31"
+MUTED = "#8794A7"
+TEXT = "#E7EDF6"
 
 
 def api(path: str, method: str = "GET", body: dict | None = None, timeout: float = 30.0) -> dict:
@@ -63,10 +67,9 @@ def pcm_to_wav_b64(pcm: bytes) -> str:
 
 
 class Recorder:
-    """Continuous microphone capture with energy-based segmentation."""
-
-    def __init__(self, on_event):
+    def __init__(self, on_event, device=None):
         self.on_event = on_event
+        self.device = device
         self.stream = None
         self._buf = bytearray()
         self._preroll = collections.deque(maxlen=3)
@@ -80,12 +83,13 @@ class Recorder:
         self._running = True
         self._buf = bytearray()
         self._preroll.clear()
-        self._silence = 0
         self._speech = False
         try:
-            self.stream = sd.RawInputStream(
-                samplerate=SAMPLE_RATE, channels=1, dtype="int16",
-                blocksize=CHUNK_BYTES // 2, callback=self._callback)
+            kwargs = dict(samplerate=SAMPLE_RATE, channels=1, dtype="int16",
+                          blocksize=CHUNK_BYTES // 2, callback=self._callback)
+            if self.device is not None:
+                kwargs["device"] = self.device
+            self.stream = sd.RawInputStream(**kwargs)
             self.stream.start()
         except Exception as error:  # noqa: BLE001
             self._running = False
@@ -135,31 +139,114 @@ class Recorder:
         self._flush()
 
 
-class VoiceWindow:
-    def __init__(self, root: tk.Tk):
-        self.root = root
+class MicButton(QPushButton):
+    """Circular mic button using Qt stylesheet (no custom QPainter -> stable on PySide6)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(84, 84)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFlat(True)
+        self.mode = "idle"
+        self.set_mode("idle")
+
+    def set_mode(self, mode: str) -> None:
+        self.mode = mode
+        if mode == "recording":
+            color, hover, glyph = "#DC2626", "#B91C1C", "■"
+        elif mode == "busy":
+            color, hover, glyph = "#475569", "#475569", "…"
+        else:
+            color, hover, glyph = "#2563EB", "#1D4ED8", "🎤"
+        self.setText(glyph)
+        self.setStyleSheet(
+            "QPushButton {{ background-color: {}; color: white; border: none; border-radius: 42px;"
+            " font-size: 30px; padding: 0px; }}"
+            "QPushButton:hover {{ background-color: {}; }}".format(color, hover))
+
+
+class LevelBars(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(96, 24)
+        self.level = 0.0
+        self.active = False
+
+    def set_level(self, rms: int, active: bool) -> None:
+        import math
+        raw = max(0.0, min(1.0, (max(0, rms) - 80) / 1800.0))
+        target = math.sqrt(raw)
+        self.level = self.level * 0.50 + target * 0.50 if active else 0.0
+        self.active = active
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        bars = 9
+        gap = 3.0
+        width = (self.width() - gap * (bars - 1)) / bars
+        base = QColor(248, 113, 113, 230) if self.active else QColor(96, 165, 250, 150)
+        for i in range(bars):
+            wave = 0.30 + 0.70 * (1.0 - abs((i - bars // 2) / (bars / 2.0)))
+            idle = (0.10 + 0.05 * math.sin(time.time() * 5.0 + i * 0.9)) if self.active else 0.0
+            height = 5.0 + (self.height() - 7.0) * (self.level * wave + idle)
+            height = max(5.0, min(float(self.height()), height))
+            x = i * (width + gap)
+            y = (self.height() - height) / 2.0
+            p.fillRect(QRectF(x, y, width, height), base)
+        p.end()
+
+
+def _label(text: str, color: str = MUTED, size: int = 11, bold: bool = False) -> QLabel:
+    widget = QLabel(text)
+    widget.setStyleSheet("color:{}; font-size:{}px; font-weight:{}; background:transparent;".format(
+        color, size, "600" if bold else "400"))
+    return widget
+
+
+class VoiceWindow(QWidget):
+    _events = Signal(str, object)
+
+    def __init__(self):
+        super().__init__()
         self.settings = self._load_settings()
+        win = self.settings.get("window") or {}
+        self.top_var = bool(win.get("topmost", True))
         self.sessions: list[dict] = []
+        self._session_rows: list[dict] = []
         self.current_session: dict | None = None
-        self.recorder: Recorder | None = None
+        self.recorder = None
         self.recording = False
         self.stopping = False
         self.transcript_parts: list[str] = []
         self.seg_queue: queue.Queue = queue.Queue()
-        self.event_queue: queue.Queue = queue.Queue()
         self.provider_id = ""
-        self.language = str((self.settings.get("language") or "auto"))
-        self._drag_x = 0
-        self._drag_y = 0
-        self._apply_window_settings()
+        self.language = "auto"
+        self._drag_pos = None
+        self._started_at = 0.0
+        self._last_loud = 0.0
+        self._busy_start = 0.0
+        self._busy_stage = ""
+        self._seg_total = 0
+        self._seg_done = 0
+        self.transcribe_errors: list[str] = []
         self._build_ui()
+        self._events.connect(self._on_event)
+        self._apply_settings()
+        self._load_devices()
         self._load_sessions()
         self._load_catalog()
-        self.root.after(100, self._drain_events)
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
-        self.root.bind("<Escape>", lambda _e: self.close())
+        self._timer = QTimer(self)
+        self._timer.setInterval(100)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+        self._watch = QTimer(self)
+        self._watch.setInterval(1500)
+        self._watch.timeout.connect(self._sync_window_from_disk)
+        self._watch.start()
 
-    # -- config ---------------------------------------------------------
+    # -- settings -------------------------------------------------------
     def _load_settings(self) -> dict:
         try:
             return api("/api/voice/settings")
@@ -172,264 +259,591 @@ class VoiceWindow:
     def _save_settings(self) -> None:
         try:
             api("/api/voice/settings", "PUT", self.settings)
-        except Exception as error:  # noqa: BLE001
-            self._status("保存设置失败：" + str(error)[:80])
+        except Exception:  # noqa: BLE001
+            pass
 
-    def _apply_window_settings(self) -> None:
+    def _apply_settings(self) -> None:
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.set_always_on_top(self.top_var)
         win = self.settings.get("window") or {}
-        self.topmost_var = tk.BooleanVar(value=bool(win.get("topmost", True)))
-        self.alpha_var = tk.DoubleVar(value=float(win.get("alpha", 0.94)))
+        alpha = float(win.get("alpha", 0.94))
+        self.alpha_slider.setValue(int(round(alpha * 100)))
+        self._apply_alpha()
         geometry = str(win.get("geometry") or "")
         if geometry:
             try:
-                self.root.geometry(geometry)
-            except tk.TclError:
-                pass
+                gx, gy = geometry.split("+")[-2:]
+                self.move(int(gx), int(gy))
+            except Exception:  # noqa: BLE001
+                self.move(140, 140)
         else:
-            self.root.geometry("400x560+120+120")
-        self.root.overrideredirect(True)
-        self.root.attributes("-topmost", bool(self.topmost_var.get()))
-        self.root.attributes("-alpha", float(self.alpha_var.get()))
+            self.move(140, 140)
+        self.adjustSize()
+
+    def set_always_on_top(self, flag: bool) -> None:
+        self.top_var = flag
+        visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, flag)
+        if visible:
+            self.show()
 
     # -- UI -------------------------------------------------------------
     def _build_ui(self) -> None:
-        bg = "#111827"
-        fg = "#e5e7eb"
-        accent = "#3b82f6"
-        self.root.configure(bg=bg)
-        top = tk.Frame(self.root, bg="#1f2937")
-        top.pack(fill="x")
-        title = tk.Label(top, text="● DSH 语音输入", bg="#1f2937", fg=fg, anchor="w", padx=8, pady=5)
-        title.pack(side="left")
-        tk.Button(top, text="×", command=self.close, bg="#1f2937", fg=fg, bd=0,
-                  activebackground="#374151", activeforeground=fg, padx=8, pady=3).pack(side="right")
-        for widget in (top, title):
-            widget.bind("<ButtonPress-1>", self._start_drag)
-            widget.bind("<B1-Motion>", self._on_drag)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 14, 14, 14)
+        self.card = QFrame()
+        self.card.setObjectName("card")
+        self.card.setStyleSheet(
+            "#card {{ background-color: rgba({}, 236); border: 1px solid rgba(255,255,255,0.10);"
+            " border-radius: 18px; }}".format(CARD_BG))
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(32)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QColor(0, 0, 0, 130))
+        # shadow disabled for test
+        outer.addWidget(self.card)
 
-        body = tk.Frame(self.root, bg=bg, padx=8, pady=6)
-        body.pack(fill="both", expand=True)
+        layout = QVBoxLayout(self.card)
+        layout.setContentsMargins(16, 12, 16, 14)
+        layout.setSpacing(8)
 
-        row = tk.Frame(body, bg=bg)
-        row.pack(fill="x")
-        tk.Label(row, text="工作区", bg=bg, fg="#9ca3af", width=6, anchor="w").pack(side="left")
-        self.ws_var = tk.StringVar(value="全部")
-        self.ws_box = ttk.Combobox(row, textvariable=self.ws_var, state="readonly", width=30)
-        self.ws_box.pack(side="left", fill="x", expand=True)
-        self.ws_box.bind("<<ComboboxSelected>>", lambda _e: self._fill_sessions())
-        tk.Button(row, text="刷新", command=self._load_sessions, padx=4).pack(side="left", padx=(4, 0))
+        # header (draggable)
+        self.header = QWidget()
+        head = QHBoxLayout(self.header)
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(8)
+        self.dot = QLabel("●")
+        self.dot.setStyleSheet("color:#22C55E; font-size:10px; background:transparent;")
+        head.addWidget(self.dot)
+        head.addWidget(_label("DSH 语音输入", TEXT, 13, True))
+        head.addStretch(1)
+        close = QPushButton("✕")
+        close.setFixedSize(24, 24)
+        close.setCursor(Qt.PointingHandCursor)
+        close.setStyleSheet("QPushButton { color:" + MUTED + "; background:transparent; border:none; font-size:13px; }"
+                            "QPushButton:hover { color:#F87171; }")
+        close.clicked.connect(self.close)
+        head.addWidget(close)
+        layout.addWidget(self.header)
 
-        row2 = tk.Frame(body, bg=bg)
-        row2.pack(fill="x", pady=(4, 0))
-        tk.Label(row2, text="会话", bg=bg, fg="#9ca3af", width=6, anchor="w").pack(side="left")
-        self.session_var = tk.StringVar()
-        self.session_box = ttk.Combobox(row2, textvariable=self.session_var, state="readonly", width=36)
-        self.session_box.pack(side="left", fill="x", expand=True)
-        self.session_box.bind("<<ComboboxSelected>>", self._on_session_change)
+        # target row
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.ws_box = QComboBox()
+        self.ws_box.setMinimumWidth(108)
+        self.ws_box.setMaximumWidth(140)
+        self.ws_box.currentIndexChanged.connect(self._fill_sessions)
+        self.session_box = QComboBox()
+        self.session_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.session_box.currentIndexChanged.connect(self._on_session_change)
+        refresh = QPushButton("↻")
+        refresh.setFixedSize(30, 30)
+        refresh.setToolTip("刷新会话")
+        refresh.setCursor(Qt.PointingHandCursor)
+        refresh.setStyleSheet(self._mini_btn_css())
+        refresh.clicked.connect(self._load_sessions)
+        row.addWidget(self.ws_box, 1)
+        row.addWidget(self.session_box, 2)
+        row.addWidget(refresh, 0)
+        layout.addLayout(row)
 
-        row3 = tk.Frame(body, bg=bg)
-        row3.pack(fill="x", pady=(4, 0))
-        tk.Label(row3, text="发送", bg=bg, fg="#9ca3af", anchor="w").pack(side="left", padx=(0, 4))
-        self.mode_var = tk.StringVar(value=str(self.settings.get("mode") or "queue"))
-        ttk.Radiobutton(row3, text="队列", value="queue", variable=self.mode_var).pack(side="left")
-        ttk.Radiobutton(row3, text="插话", value="steer", variable=self.mode_var).pack(side="left", padx=(4, 8))
-        self.llm_var = tk.BooleanVar(value=bool((self.settings.get("llm") or {}).get("enabled", True)))
-        ttk.Checkbutton(row3, text="小模型纠错", variable=self.llm_var).pack(side="left")
+        # mode row
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(8)
+        seg = QFrame()
+        seg.setObjectName("seg")
+        seg.setStyleSheet("#seg { background:#0C1118; border:1px solid #243043; border-radius:9px; }")
+        seg_l = QHBoxLayout(seg)
+        seg_l.setContentsMargins(3, 3, 3, 3)
+        seg_l.setSpacing(2)
+        self.queue_btn = QPushButton("队列")
+        self.steer_btn = QPushButton("插话")
+        for btn in (self.queue_btn, self.steer_btn):
+            btn.setCheckable(True)
+            btn.setAutoExclusive(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setStyleSheet(
+                "QPushButton { color:" + MUTED + "; background:transparent; border:none; border-radius:6px;"
+                " padding:4px 14px; font-size:12px; }"
+                "QPushButton:checked { color:#EFF6FF; background:#2563EB; font-weight:600; }")
+            seg_l.addWidget(btn)
+        (self.queue_btn if (self.settings.get("mode") or "queue") == "queue" else self.steer_btn).setChecked(True)
+        mode_row.addWidget(seg)
+        self.llm_check = QCheckBox("小模型纠错")
+        self.llm_check.setChecked(bool((self.settings.get("llm") or {}).get("enabled", True)))
+        self.llm_check.setCursor(Qt.PointingHandCursor)
+        self.llm_check.setStyleSheet(
+            "QCheckBox { color:" + MUTED + "; font-size:12px; spacing:5px; }"
+            "QCheckBox::indicator { width:14px; height:14px; border-radius:4px;"
+            " border:1px solid #334155; background:#0C1118; }"
+            "QCheckBox::indicator:checked { background:#2563EB; border-color:#2563EB; }")
+        mode_row.addWidget(self.llm_check)
+        mode_row.addStretch(1)
+        self.more_btn = QPushButton("附加提示词 ▾")
+        self.more_btn.setCursor(Qt.PointingHandCursor)
+        self.more_btn.setCheckable(True)
+        self.more_btn.setChecked(bool((self.settings.get("window") or {}).get("options_open", False)))
+        self.more_btn.setStyleSheet(self._mini_btn_css())
+        self.more_btn.toggled.connect(self._toggle_options)
+        mode_row.addWidget(self.more_btn)
+        layout.addLayout(mode_row)
 
-        row4 = tk.Frame(body, bg=bg)
-        row4.pack(fill="x", pady=(4, 0))
-        tk.Label(row4, text="目标", bg=bg, fg="#9ca3af", width=6, anchor="w").pack(side="left")
-        self.goal_var = tk.StringVar()
-        tk.Entry(row4, textvariable=self.goal_var, bg="#0b1220", fg=fg, insertbackground=fg).pack(side="left", fill="x", expand=True)
-        row5 = tk.Frame(body, bg=bg)
-        row5.pack(fill="x", pady=(4, 0))
-        tk.Label(row5, text="计划", bg=bg, fg="#9ca3af", width=6, anchor="w").pack(side="left")
-        self.plan_var = tk.StringVar()
-        tk.Entry(row5, textvariable=self.plan_var, bg="#0b1220", fg=fg, insertbackground=fg).pack(side="left", fill="x", expand=True)
+        # collapsible options
+        self.options_panel = QWidget()
+        opt = QVBoxLayout(self.options_panel)
+        opt.setContentsMargins(0, 2, 0, 0)
+        opt.setSpacing(5)
+        mic_head = QHBoxLayout()
+        mic_head.addWidget(_label("麦克风", MUTED, 11))
+        self.device_box = QComboBox()
+        self.device_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.device_box.currentIndexChanged.connect(self._on_device_change)
+        mic_head.addWidget(self.device_box, 1)
+        opt.addLayout(mic_head)
+        prompt_head = QHBoxLayout()
+        prompt_head.addWidget(_label("附加提示词（放最前）", MUTED, 11))
+        prompt_head.addStretch(1)
+        self.global_btn = QPushButton("设为全局默认")
+        self.global_btn.setCursor(Qt.PointingHandCursor)
+        self.global_btn.setStyleSheet(self._mini_btn_css())
+        self.global_btn.clicked.connect(self._set_global_prompt)
+        prompt_head.addWidget(self.global_btn)
+        opt.addLayout(prompt_head)
+        self.prompt_edit = QPlainTextEdit()
+        self.prompt_edit.setPlaceholderText("例如：切记不要影响其他业务，不要进行高危命令操作")
+        self.prompt_edit.setFixedHeight(62)
+        opt.addWidget(self.prompt_edit)
+        self.options_panel.setVisible(self.more_btn.isChecked())
+        layout.addWidget(self.options_panel)
 
-        tk.Label(body, text="附加提示词（放最前，按会话记忆；留空用全局）", bg=bg, fg="#9ca3af",
-                 anchor="w").pack(fill="x", pady=(6, 0))
-        self.prompt_text = tk.Text(body, height=3, bg="#0b1220", fg=fg, insertbackground=fg,
-                                   wrap="word", relief="flat")
-        self.prompt_text.pack(fill="x")
-        prompt_btns = tk.Frame(body, bg=bg)
-        prompt_btns.pack(fill="x")
-        tk.Button(prompt_btns, text="设为全局默认", command=self._set_global_prompt,
-                  bg="#374151", fg=fg, bd=0, padx=5, pady=2).pack(side="right")
+        # mic row
+        mic_row = QHBoxLayout()
+        mic_row.setContentsMargins(0, 4, 0, 2)
+        mic_row.setSpacing(14)
+        self.mic = MicButton()
+        self.mic.clicked.connect(self.toggle_recording)
+        mic_row.addWidget(self.mic)
+        info_col = QVBoxLayout()
+        info_col.setSpacing(3)
+        self.state_label = _label("点击麦克风开始说话", TEXT, 15, True)
+        self.hint_label = _label("停顿自动分段 · 再点一次停止", MUTED, 11)
+        self.bars = LevelBars()
+        bar_row = QHBoxLayout()
+        bar_row.setSpacing(6)
+        bar_row.addWidget(self.bars)
+        bar_row.addStretch(1)
+        info_col.addWidget(self.state_label)
+        info_col.addLayout(bar_row)
+        info_col.addWidget(self.hint_label)
+        self.progress = QProgressBar()
+        self.progress.setFixedHeight(4)
+        self.progress.setTextVisible(False)
+        self.progress.setRange(0, 0)
+        self.progress.setStyleSheet(
+            "QProgressBar { background:#1E293B; border:none; border-radius:2px; }"
+            "QProgressBar::chunk { background:#3B82F6; border-radius:2px; }")
+        self.progress.setVisible(False)
+        info_col.addWidget(self.progress)
+        mic_row.addLayout(info_col, 1)
+        layout.addLayout(mic_row)
 
-        self.mic_btn = tk.Button(body, text="🎤 点击开始说话", command=self.toggle_recording,
-                                 bg=accent, fg="white", activebackground="#2563eb",
-                                 font=("Segoe UI", 13, "bold"), height=2, bd=0)
-        self.mic_btn.pack(fill="x", pady=(6, 2))
-        self.status_var = tk.StringVar(value="就绪")
-        tk.Label(body, textvariable=self.status_var, bg=bg, fg="#9ca3af", anchor="w").pack(fill="x")
+        # results (hidden until transcript)
+        self.result_card = QFrame()
+        self.result_card.setObjectName("result")
+        self.result_card.setStyleSheet(
+            "#result { background: rgba(9,13,20,0.76); border: 1px solid #1F2A3A; border-radius: 12px; }")
+        res = QVBoxLayout(self.result_card)
+        res.setContentsMargins(10, 8, 10, 8)
+        res.setSpacing(4)
+        res.addWidget(_label("原话（保留，可编辑）", MUTED, 11))
+        self.original_edit = QPlainTextEdit()
+        self.original_edit.setFixedHeight(58)
+        self.original_edit.setPlaceholderText("识别到的原始文字")
+        res.addWidget(self.original_edit)
+        res.addWidget(_label("整理（去口水词 / 纠错，可编辑）", MUTED, 11))
+        self.optimized_edit = QPlainTextEdit()
+        self.optimized_edit.setFixedHeight(58)
+        self.optimized_edit.setPlaceholderText("整理后的文字（与原话一起发送）")
+        res.addWidget(self.optimized_edit)
+        self.meta_label = _label("", "#7DD3FC", 10)
+        res.addWidget(self.meta_label)
+        self.result_card.setVisible(False)
+        layout.addWidget(self.result_card)
 
-        tk.Label(body, text="原话（保留）", bg=bg, fg="#9ca3af", anchor="w").pack(fill="x", pady=(4, 0))
-        self.original_text = tk.Text(body, height=4, bg="#0b1220", fg=fg, insertbackground=fg, wrap="word", relief="flat")
-        self.original_text.pack(fill="x")
-        tk.Label(body, text="整理（去口水词/纠错；可编辑）", bg=bg, fg="#9ca3af", anchor="w").pack(fill="x")
-        self.optimized_text = tk.Text(body, height=4, bg="#0b1220", fg=fg, insertbackground=fg, wrap="word", relief="flat")
-        self.optimized_text.pack(fill="x")
+        # footer
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        foot.addWidget(_label("透明度", MUTED, 11))
+        self.alpha_slider = QSlider(Qt.Horizontal)
+        self.alpha_slider.setRange(45, 100)
+        self.alpha_slider.setFixedWidth(88)
+        self.alpha_slider.setCursor(Qt.PointingHandCursor)
+        self.alpha_slider.valueChanged.connect(self._apply_alpha)
+        self.alpha_slider.sliderReleased.connect(self._remember_window)
+        foot.addWidget(self.alpha_slider)
+        foot.addStretch(1)
+        self.send_btn = QPushButton("发送")
+        self.send_btn.setFixedSize(96, 34)
+        self.send_btn.setCursor(Qt.PointingHandCursor)
+        self.send_btn.setStyleSheet(
+            "QPushButton { color:white; background:#16A34A; border:none; border-radius:9px;"
+            " font-size:13px; font-weight:600; }"
+            "QPushButton:hover { background:#15803D; }"
+            "QPushButton:disabled { background:#1F2937; color:#64748B; }")
+        self.send_btn.clicked.connect(self.send)
+        foot.addWidget(self.send_btn)
+        layout.addLayout(foot)
 
-        bottom = tk.Frame(body, bg=bg)
-        bottom.pack(fill="x", pady=(6, 0))
-        self.top_var = self.topmost_var
-        ttk.Checkbutton(bottom, text="置顶", variable=self.top_var, command=self._apply_top).pack(side="left")
-        tk.Label(bottom, text="透明", bg=bg, fg="#9ca3af").pack(side="left", padx=(6, 0))
-        self.alpha_scale = tk.Scale(bottom, from_=0.55, to=1.0, resolution=0.01, orient="horizontal",
-                                    variable=self.alpha_var, showvalue=False, length=70, bg=bg,
-                                    highlightthickness=0, command=lambda _v: self._apply_alpha())
-        self.alpha_scale.pack(side="left")
-        tk.Button(bottom, text="发送", command=self.send, bg="#16a34a", fg="white", bd=0,
-                  padx=14, pady=4, font=("Segoe UI", 11, "bold")).pack(side="right")
+        self.setStyleSheet(self._global_css())
+        self.setFixedWidth(452)
+        self.send_btn.setEnabled(False)
 
-    def _start_drag(self, event) -> None:
-        self._drag_x, self._drag_y = event.x, event.y
+    def _global_css(self) -> str:
+        return """
+        QWidget { font-family: 'Microsoft YaHei UI', 'Segoe UI', sans-serif; color: #E7EDF6; }
+        QComboBox, QLineEdit, QPlainTextEdit {
+            background: #0C1118; color: #E7EDF6; border: 1px solid #243043;
+            border-radius: 8px; padding: 4px 8px; font-size: 12px;
+            selection-background-color: #2563EB;
+        }
+        QComboBox:hover, QLineEdit:hover, QPlainTextEdit:hover { border-color: #334155; }
+        QComboBox:focus, QLineEdit:focus, QPlainTextEdit:focus { border-color: #3B82F6; }
+        QComboBox::drop-down { border: none; width: 20px; }
+        QComboBox QAbstractItemView {
+            background: #0F1622; color: #E7EDF6; border: 1px solid #243043;
+            selection-background-color: #2563EB; outline: none;
+        }
+        QPlainTextEdit { padding: 5px 7px; }
+        QScrollBar:vertical { background: transparent; width: 8px; }
+        QScrollBar::handle:vertical { background: #334155; border-radius: 4px; min-height: 16px; }
+        QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
+        QToolTip { background: #0F1622; color: #E7EDF6; border: 1px solid #334155; padding: 4px; }
+        """
 
-    def _on_drag(self, event) -> None:
-        x = self.root.winfo_x() + event.x - self._drag_x
-        y = self.root.winfo_y() + event.y - self._drag_y
-        self.root.geometry("+{}+{}".format(x, y))
+    @staticmethod
+    def _mini_btn_css() -> str:
+        return ("QPushButton { color:#94A3B8; background:transparent; border:1px solid rgba(255,255,255,0.12);"
+                " border-radius:7px; padding:3px 8px; font-size:11px; }"
+                "QPushButton:hover { color:#E2E8F0; border-color:#3B82F6; }")
 
-    def _apply_top(self) -> None:
-        self.root.attributes("-topmost", bool(self.top_var.get()))
-        self._remember_window()
+    # -- window helpers -------------------------------------------------
+    @staticmethod
+    def _settings_file():
+        try:
+            from ..core.platform import locations
+            return locations().state / "voice-settings.json"
+        except Exception:  # noqa: BLE001
+            return None
 
-    def _apply_alpha(self) -> None:
-        self.root.attributes("-alpha", float(self.alpha_var.get()))
-        self._remember_window()
+    def _sync_window_from_disk(self) -> None:
+        """Apply tray-side changes (currently always-on-top) without reloading prompts."""
+        path = self._settings_file()
+        if path is None:
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        want = bool(((data or {}).get("window") or {}).get("topmost", self.top_var))
+        if want != self.top_var:
+            self.top_var = want
+            self.set_always_on_top(want)
+
+
+    def _apply_alpha(self, *_args) -> None:
+        alpha = self.alpha_slider.value() / 100.0
+        value = int(round(alpha * 255))
+        self.card.setStyleSheet(
+            "#card {{ background-color: rgba({}, {}); border: 1px solid rgba(255,255,255,0.10);"
+            " border-radius: 18px; }}".format(CARD_BG, max(110, value)))
 
     def _remember_window(self) -> None:
         win = self.settings.setdefault("window", {})
-        win["topmost"] = bool(self.top_var.get())
-        win["alpha"] = round(float(self.alpha_var.get()), 2)
-        try:
-            win["geometry"] = self.root.winfo_geometry()
-        except tk.TclError:
-            pass
+        win["topmost"] = bool(self.top_var)
+        win["alpha"] = round(self.alpha_slider.value() / 100.0, 2)
+        win["options_open"] = bool(self.more_btn.isChecked())
+        win["geometry"] = "+{}+{}".format(self.x(), self.y())
+        self._save_settings()
 
-    def _status(self, text: str) -> None:
-        self.status_var.set(text)
+    def _toggle_options(self, checked: bool) -> None:
+        self.options_panel.setVisible(checked)
+        self.more_btn.setText("附加提示词 ▴" if checked else "附加提示词 ▾")
+        self.adjustSize()
+        self._remember_window()
+
+    def _draggable_at(self, pos: QPoint) -> bool:
+        child = self.childAt(pos)
+        while child is not None and child is not self.header and child is not self.card:
+            child = child.parentWidget()
+        return child is self.header
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self._draggable_at(event.position().toPoint()):
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if getattr(self, "_drag_pos", None) is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if getattr(self, "_drag_pos", None) is not None:
+            self._drag_pos = None
+            self._remember_window()
+        super().mouseReleaseEvent(event)
+
+    def closeEvent(self, event) -> None:
+        try:
+            if self.recording:
+                self.stop_recording()
+            self._save_session_texts()
+        except Exception:  # noqa: BLE001
+            pass
+        super().closeEvent(event)
 
     # -- sessions -------------------------------------------------------
     def _load_sessions(self) -> None:
-        try:
-            data = api("/api/web-sessions?limit=500")
-        except Exception as error:  # noqa: BLE001
-            self._status("读取会话失败：" + str(error)[:80])
-            return
-        self.sessions = list(data.get("sessions") or [])
+        def work():
+            try:
+                data = api("/api/web-sessions?limit=500")
+                self._events.emit("sessions", data.get("sessions") or [])
+            except Exception as error:  # noqa: BLE001
+                self._events.emit("error", "读取会话失败：" + str(error)[:100])
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_sessions(self, sessions: list) -> None:
+        self.sessions = list(sessions or [])
         workspaces = sorted({str(s.get("cwd") or "") for s in self.sessions if s.get("cwd")})
-        self.ws_box["values"] = ["全部"] + workspaces
-        if self.ws_var.get() not in self.ws_box["values"]:
-            self.ws_var.set("全部")
+        self.ws_box.blockSignals(True)
+        self.ws_box.clear()
+        self.ws_box.addItem("全部工作区", "")
+        for ws in workspaces:
+            label = ws.replace("\\", "/").rstrip("/").split("/")[-1] or ws
+            self.ws_box.addItem(label + "  ·  " + ws, ws)
+        self.ws_box.blockSignals(False)
         self._fill_sessions()
 
-    def _visible_sessions(self) -> list[dict]:
-        ws = self.ws_var.get()
-        rows = self.sessions if ws == "全部" else [s for s in self.sessions if str(s.get("cwd") or "") == ws]
-        return rows
-
-    def _session_label(self, s: dict) -> str:
-        sid = str(s.get("session_id") or "")
-        title = str(s.get("title") or "(未命名)")
-        cwd = str(s.get("cwd") or "")
-        base = cwd.replace("\\", "/").rstrip("/").split("/")[-1] if cwd else ""
-        flag = "● " if s.get("running") else ""
-        return "{}〔{}〕{} · {}".format(flag, base, title[:26], sid[:14])
-
-    def _fill_sessions(self) -> None:
-        rows = self._visible_sessions()
-        self._labels = [self._session_label(s) for s in rows]
-        self.session_box["values"] = self._labels
-        if self.session_var.get() not in self._labels:
-            self.session_var.set(self._labels[0] if self._labels else "")
+    def _fill_sessions(self, *_args) -> None:
+        ws = self.ws_box.currentData() or ""
+        rows = [s for s in self.sessions if not ws or str(s.get("cwd") or "") == ws]
+        self._session_rows = rows
+        self.session_box.blockSignals(True)
+        self.session_box.clear()
+        for s in rows:
+            sid = str(s.get("session_id") or "")
+            title = str(s.get("title") or "(未命名)")
+            cwd = str(s.get("cwd") or "").replace("\\", "/").rstrip("/").split("/")[-1]
+            flag = "● " if s.get("running") else ""
+            self.session_box.addItem("{}〔{}〕{} · {}".format(flag, cwd or "?", title[:22], sid[:12]), sid)
+        self.session_box.blockSignals(False)
         self._on_session_change()
 
-    def _on_session_change(self, _event=None) -> None:
-        label = self.session_var.get()
-        reply = getattr(self, "_labels", [])
-        if label not in reply:
+    def _on_session_change(self, *_args) -> None:
+        idx = self.session_box.currentIndex()
+        rows = getattr(self, "_session_rows", [])
+        if idx < 0 or idx >= len(rows):
             self.current_session = None
             return
-        row = self._visible_sessions()[reply.index(label)]
-        self.current_session = row
-        sid = str(row.get("session_id") or "")
+        self.current_session = rows[idx]
+        sid = str(self.current_session.get("session_id") or "")
         prompts = self.settings.get("session_prompts") or {}
         goals = self.settings.get("session_goals") or {}
         plans = self.settings.get("session_plans") or {}
-        prompt = prompts.get(sid, self.settings.get("global_prompt") or "")
-        self._set_text(self.prompt_text, prompt)
-        self.goal_var.set(goals.get(sid, self.settings.get("goal") or ""))
-        self.plan_var.set(plans.get(sid, self.settings.get("plan") or ""))
-
-    @staticmethod
-    def _set_text(widget: tk.Text, value: str) -> None:
-        widget.delete("1.0", "end")
-        widget.insert("1.0", value)
-
-    @staticmethod
-    def _get_text(widget: tk.Text) -> str:
-        return widget.get("1.0", "end").strip()
+        self.prompt_edit.setPlainText(prompts.get(sid, self.settings.get("global_prompt") or ""))
 
     def _save_session_texts(self) -> None:
-        self.settings["mode"] = self.mode_var.get()
-        self.settings.setdefault("llm", {})["enabled"] = bool(self.llm_var.get())
+        self.settings["mode"] = "steer" if self.steer_btn.isChecked() else "queue"
+        self.settings.setdefault("llm", {})["enabled"] = bool(self.llm_check.isChecked())
         if self.current_session:
             sid = str(self.current_session.get("session_id") or "")
-            (self.settings.setdefault("session_prompts", {}))[sid] = self._get_text(self.prompt_text)
-            (self.settings.setdefault("session_goals", {}))[sid] = self.goal_var.get().strip()
-            (self.settings.setdefault("session_plans", {}))[sid] = self.plan_var.get().strip()
+            (self.settings.setdefault("session_prompts", {}))[sid] = self.prompt_edit.toPlainText().strip()
         self._remember_window()
-        self._save_settings()
 
     def _set_global_prompt(self) -> None:
-        self.settings["global_prompt"] = self._get_text(self.prompt_text)
+        self.settings["global_prompt"] = self.prompt_edit.toPlainText().strip()
         self._save_settings()
-        self._status("已保存为全局默认提示词")
+        self._flash("已保存为全局默认提示词")
 
-    # -- speech catalog -------------------------------------------------
+    # -- microphone devices ----------------------------------------------
+    def _load_devices(self) -> None:
+        def work():
+            try:
+                import sounddevice as sd
+                devs = [(i, str(d.get("name") or "")) for i, d in enumerate(sd.query_devices())
+                        if int(d.get("max_input_channels") or 0) > 0]
+            except Exception:  # noqa: BLE001
+                devs = []
+            self._events.emit("devices", devs)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_devices(self, devs) -> None:
+        self.device_box.blockSignals(True)
+        self.device_box.clear()
+        self.device_box.addItem("系统默认麦克风", None)
+        for index, name in devs or []:
+            self.device_box.addItem(str(name)[:34], index)
+        saved = self.settings.get("input_device")
+        pos = self.device_box.findData(saved) if saved is not None else -1
+        self.device_box.setCurrentIndex(pos if pos >= 0 else 0)
+        self.device_box.blockSignals(False)
+
+    def _on_device_change(self, *_args) -> None:
+        self.settings["input_device"] = self.device_box.currentData()
+        self._save_settings()
+        if self.recording:
+            self._flash("麦克风将在下次录音生效")
+
+    def _selected_device(self):
+        try:
+            return self.device_box.currentData()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _on_rec_event(self, kind: str, data) -> None:
+        if kind == "segment":
+            self.seg_queue.put(("segment", data))
+            self._events.emit("segment_queued", None)
+        else:
+            self._events.emit(kind, data)
+
+    # -- catalog ---------------------------------------------------------
     def _load_catalog(self) -> None:
         def work():
             try:
                 data = api("/api/voice/catalog", timeout=20)
                 selection = data.get("selection") or {}
-                self.provider_id = str(selection.get("providerId") or "")
-                lang = str(self.settings.get("language") or "")
-                if not lang:
-                    lang = str(selection.get("language") or "auto")
-                self.language = lang or "auto"
-                self.root.after(0, lambda: self._status("语音引擎就绪：" + (self.provider_id or "默认")))
+                self._events.emit("catalog", {
+                    "provider": str(selection.get("providerId") or ""),
+                    "language": str(self.settings.get("language") or selection.get("language") or "auto"),
+                })
             except Exception as error:  # noqa: BLE001
-                self.root.after(0, lambda: self._status("语音引擎不可用：" + str(error)[:80]))
+                self._events.emit("catalog_error", str(error)[:120])
         threading.Thread(target=work, daemon=True).start()
 
-    # -- recording / transcription --------------------------------------
+    # -- events / timer --------------------------------------------------
+    def _tick(self) -> None:
+        now = time.time()
+        if self.recording:
+            m, s = divmod(int(now - self._started_at), 60)
+            self.state_label.setText("正在聆听  {:02d}:{:02d}".format(m, s))
+            self.dot.setStyleSheet("color:#EF4444; font-size:10px; background:transparent;")
+            if now - self._started_at > 3 and now - self._last_loud > 3:
+                self._flash("未检测到声音，请检查麦克风设备", True)
+            elif now - self._last_loud < 1.0:
+                self._flash("正在接收声音 · 已捕获 {} 段 · 停顿自动分段".format(self._seg_total))
+        elif self.mic.mode == "busy" and self._busy_start:
+            elapsed = int(now - self._busy_start)
+            if self._busy_stage == "transcribe":
+                self.state_label.setText("转写中…")
+                self._flash("第 {}/{} 段 · 已用 {}s（单段超时 60s）".format(
+                    min(self._seg_done + 1, max(1, self._seg_total)), max(1, self._seg_total), elapsed))
+            elif self._busy_stage == "optimize":
+                self.state_label.setText("整理中…")
+                self._flash("已用 {}s（小模型较慢时可关闭“小模型纠错”）".format(elapsed))
+
+    def _flash(self, text: str, error: bool = False) -> None:
+        self.hint_label.setText(text)
+        self.hint_label.setStyleSheet("color:{}; font-size:11px; background:transparent;".format(
+            "#F87171" if error else MUTED))
+
+    def _on_event(self, kind: str, payload) -> None:
+        if kind == "level":
+            rms = int(payload or 0)
+            if rms > 420:
+                self._last_loud = time.time()
+            self.bars.set_level(rms, self.recording)
+        elif kind == "segment_queued":
+            self._seg_total += 1
+        elif kind == "devices":
+            self._on_devices(payload)
+        elif kind == "transcribing":
+            info = payload or {}
+            self.state_label.setText("转写中… 第 {} 段".format(info.get("index") or 1))
+            self._flash("已用 {}s · 已捕获 {} 段".format(info.get("elapsed") or 0, self._seg_total))
+        elif kind == "transcribe_error":
+            self._flash(str(payload), True)
+        elif kind == "sessions":
+            self._on_sessions(payload)
+        elif kind == "catalog":
+            self.provider_id = payload.get("provider", "")
+            self.language = payload.get("language", "auto")
+            self._flash("语音引擎：" + (self.provider_id or "默认"))
+        elif kind == "catalog_error":
+            self._flash("语音引擎不可用：" + str(payload), True)
+        elif kind == "partial":
+            text = payload.get("text") if isinstance(payload, dict) else str(payload)
+            self.original_edit.setPlainText(str(text or ""))
+            self.result_card.setVisible(True)
+            self.adjustSize()
+            self.state_label.setText("转写中…")
+            self._flash("已识别 {} 段".format(len(self.transcript_parts)))
+        elif kind == "transcribed":
+            self._on_transcribed(payload)
+        elif kind == "optimized":
+            self._on_optimized(payload or {})
+        elif kind == "error":
+            self._busy_stage = ""
+            self._busy_start = 0.0
+            if hasattr(self, "progress"):
+                self.progress.setVisible(False)
+            self._flash(str(payload), True)
+            self.state_label.setText("出错了")
+            self.mic.set_mode("idle")
+            self.send_btn.setEnabled(bool(self.original_edit.toPlainText().strip() or self.optimized_edit.toPlainText().strip()))
+        elif kind == "sent":
+            self._flash(str(payload))
+            self.state_label.setText("已发送")
+            self.dot.setStyleSheet("color:#22C55E; font-size:10px; background:transparent;")
+            self.mic.set_mode("idle")
+            self.send_btn.setEnabled(True)
+
+    # -- recording -------------------------------------------------------
     def toggle_recording(self) -> None:
         if self.recording:
             self.stop_recording()
+        elif self.mic.mode == "busy":
+            self._flash("正在转写/整理，请稍候…")
         else:
             self.start_recording()
 
     def start_recording(self) -> None:
         if not self.current_session:
-            messagebox.showwarning("未选择会话", "请先选择目标会话")
+            QMessageBox.information(self, "未选择会话", "请先选择目标会话")
             return
         self._save_session_texts()
         self.transcript_parts = []
-        self._set_text(self.original_text, "")
-        self._set_text(self.optimized_text, "")
+        self._set_results("", "")
+        self.result_card.setVisible(False)
+        self.adjustSize()
+        self._elapsed = 0
+        self.seg_queue = queue.Queue()
+        self._seg_total = 0
+        self._seg_done = 0
+        self.transcribe_errors = []
+        self._last_loud = time.time()
+        self._busy_start = 0.0
+        self._busy_stage = ""
         try:
-            self.recorder = Recorder(self.event_queue.put)
+            self.recorder = Recorder(self._on_rec_event, device=self._selected_device())
             self.recorder.start()
         except Exception as error:  # noqa: BLE001
-            messagebox.showerror("麦克风不可用", str(error))
-            self._status("麦克风不可用")
+            QMessageBox.warning(self, "麦克风不可用", str(error))
+            self._flash("麦克风不可用", True)
             return
         self.recording = True
         self.stopping = False
-        self.mic_btn.configure(text="⏹ 停止并整理", bg="#dc2626", activebackground="#b91c1c")
-        self._status("录音中… 说话停顿会自动分段，再点一次停止")
+        self._started_at = time.time()
+        self.progress.setVisible(False)
+        self.mic.set_mode("recording")
+        self.state_label.setText("正在聆听  00:00")
+        self.dot.setStyleSheet("color:#EF4444; font-size:10px; background:transparent;")
+        self._flash("正在接收声音 · 停顿自动分段，再点一次停止并整理")
         threading.Thread(target=self._transcribe_worker, daemon=True).start()
 
     def stop_recording(self) -> None:
@@ -443,129 +857,144 @@ class VoiceWindow:
         except Exception:  # noqa: BLE001
             pass
         self.recorder = None
-        self.mic_btn.configure(text="🎤 点击开始说话", bg="#3b82f6", activebackground="#2563eb")
-        self._status("正在转写剩余语音…")
+        self.seg_queue.put(("stop", None))
+        self.bars.set_level(0, False)
+        self.mic.set_mode("busy")
+        self._busy_start = time.time()
+        self._busy_stage = "transcribe"
+        self.progress.setVisible(True)
+        self.state_label.setText("转写中…")
+        self._flash("正在转写剩余 {} 段…".format(max(0, self._seg_total - self._seg_done)))
 
     def _transcribe_worker(self) -> None:
         while True:
-            if self.stopping and self.seg_queue.empty():
-                self.event_queue.put(("transcribed", "\n".join(p for p in self.transcript_parts if p)))
+            item = self.seg_queue.get()
+            if isinstance(item, tuple) and item[0] == "stop":
                 break
-            try:
-                wav_b64 = self.seg_queue.get(timeout=0.15)
-            except queue.Empty:
-                continue
+            wav_b64 = item[1] if isinstance(item, tuple) else item
+            index = self._seg_done + 1
+            self._events.emit("transcribing", {
+                "index": index,
+                "elapsed": round(time.time() - self._busy_start, 1) if self._busy_start else 0,
+            })
             try:
                 result = api("/api/voice/transcribe", "POST", {
                     "audio_base64": wav_b64,
                     "provider_id": self.provider_id,
                     "language": self.language,
-                }, timeout=200)
+                }, timeout=60)
                 text = str(result.get("text") or "").strip()
+                self._seg_done += 1
                 if text:
                     self.transcript_parts.append(text)
-                    self.event_queue.put(("partial", "\n".join(self.transcript_parts)))
+                    self._events.emit("partial", {"text": "\n".join(self.transcript_parts),
+                                                  "done": self._seg_done, "total": self._seg_total})
             except Exception as error:  # noqa: BLE001
-                self.event_queue.put(("error", "转写失败：" + str(error)[:120]))
+                self._seg_done += 1
+                self.transcribe_errors.append("第 {} 段：{}".format(index, str(error)[:100]))
+                self._events.emit("transcribe_error", "第 {} 段转写失败：{}".format(index, str(error)[:100]))
+        text = "\n".join(p for p in self.transcript_parts if p)
+        self._events.emit("transcribed", {"text": text, "errors": list(self.transcribe_errors),
+                                          "segments": self._seg_done})
 
-    def _drain_events(self) -> None:
-        try:
-            while True:
-                kind, payload = self.event_queue.get_nowait()
-                if kind == "level":
-                    continue
-                if kind == "segment":
-                    self.seg_queue.put(payload)
-                elif kind == "partial":
-                    self._set_text(self.original_text, payload)
-                    self._status("转写中… 已识别 {} 段".format(len(self.transcript_parts)))
-                elif kind == "transcribed":
-                    self._on_transcribed(payload)
-                elif kind == "optimized":
-                    self._on_optimized(payload)
-                elif kind == "error":
-                    self._status(str(payload)[:120])
-                elif kind == "sent":
-                    self._status(str(payload)[:120])
-        except queue.Empty:
-            pass
-        self.root.after(100, self._drain_events)
-
-    def _on_transcribed(self, text: str) -> None:
-        self._set_text(self.original_text, text)
+    def _on_transcribed(self, payload) -> None:
+        if isinstance(payload, dict):
+            text = str(payload.get("text") or "")
+            errors = payload.get("errors") or []
+        else:
+            text, errors = str(payload or ""), []
+        self._busy_stage = ""
+        self._busy_start = 0.0
+        self._set_results(text, "")
+        self.result_card.setVisible(True)
+        self.adjustSize()
         if not text.strip():
-            self._status("没有识别到语音内容，请重试")
+            if errors:
+                self._flash("转写失败：" + str(errors[0])[:120], True)
+            else:
+                self._flash("没有识别到语音内容，请重试", True)
+            self.state_label.setText("未识别到内容")
+            self.progress.setVisible(False)
+            self.mic.set_mode("idle")
             return
-        self._status("正在整理（去口水词/纠错）…")
+        self._busy_start = time.time()
+        self._busy_stage = "optimize"
+        self.progress.setVisible(True)
+        self.state_label.setText("整理中…")
+        self.dot.setStyleSheet("color:#F59E0B; font-size:10px; background:transparent;")
         sid = str((self.current_session or {}).get("session_id") or "")
         cwd = str((self.current_session or {}).get("cwd") or "")
-        use_llm = bool(self.llm_var.get())
+        use_llm = bool(self.llm_check.isChecked())
 
         def work():
             try:
                 result = api("/api/voice/optimize", "POST", {
                     "text": text, "session_id": sid, "cwd": cwd, "use_llm": use_llm,
                 }, timeout=150)
-                self.event_queue.put(("optimized", result))
+                self._events.emit("optimized", result)
             except Exception as error:  # noqa: BLE001
-                self.event_queue.put(("error", "整理失败：" + str(error)[:120]))
+                self._events.emit("error", "整理失败：" + str(error)[:120])
         threading.Thread(target=work, daemon=True).start()
 
     def _on_optimized(self, result: dict) -> None:
-        self._set_text(self.original_text, str(result.get("original") or ""))
-        self._set_text(self.optimized_text, str(result.get("optimized") or result.get("cleaned") or ""))
+        self._busy_stage = ""
+        self._busy_start = 0.0
+        self.progress.setVisible(False)
+        self._set_results(str(result.get("original") or ""),
+                          str(result.get("optimized") or result.get("cleaned") or ""))
+        self.result_card.setVisible(True)
+        self.adjustSize()
         notes = []
         if result.get("llm_used"):
-            notes.append("小模型纠错：" + str(result.get("llm_model") or ""))
+            notes.append("小模型纠错 · " + str(result.get("llm_model") or "ollama"))
         elif result.get("llm_error"):
-            notes.append("小模型未生效（已用规则版）：" + str(result.get("llm_error"))[:60])
+            notes.append("已用规则版（小模型未生效：" + str(result.get("llm_error"))[:46] + "）")
+        else:
+            notes.append("规则整理")
         if result.get("corrections"):
             notes.append("词表修正 {} 处".format(len(result["corrections"])))
-        self._status("已整理，可编辑后点发送" + ("｜" + "；".join(notes) if notes else ""))
+        self.meta_label.setText(" · ".join(notes))
+        self.state_label.setText("可编辑后发送")
+        self.dot.setStyleSheet("color:#22C55E; font-size:10px; background:transparent;")
+        self.mic.set_mode("idle")
+        self.send_btn.setEnabled(True)
+
+    def _set_results(self, original: str, optimized: str) -> None:
+        self.original_edit.setPlainText(original)
+        self.optimized_edit.setPlainText(optimized)
+        self.meta_label.setText("")
+        self.send_btn.setEnabled(bool(original.strip() or optimized.strip()))
 
     # -- send ------------------------------------------------------------
     def send(self) -> None:
         session = self.current_session
         if not session:
-            messagebox.showwarning("未选择会话", "请先选择目标会话")
+            QMessageBox.information(self, "未选择会话", "请先选择目标会话")
             return
-        original = self._get_text(self.original_text)
-        optimized = self._get_text(self.optimized_text)
+        original = self.original_edit.toPlainText().strip()
+        optimized = self.optimized_edit.toPlainText().strip()
         if not original and not optimized:
-            messagebox.showwarning("没有内容", "请先录音并转写")
+            QMessageBox.information(self, "没有内容", "请先录音并转写")
             return
         self._save_session_texts()
         payload = {
             "session_id": str(session.get("session_id") or ""),
-            "mode": self.mode_var.get(),
-            "prompt": self._get_text(self.prompt_text),
-            "goal": self.goal_var.get().strip(),
-            "plan": self.plan_var.get().strip(),
+            "mode": "steer" if self.steer_btn.isChecked() else "queue",
+            "prompt": self.prompt_edit.toPlainText().strip(),
             "original": original,
             "optimized": optimized,
         }
-        self._status("发送中…")
+        self.send_btn.setEnabled(False)
+        self.state_label.setText("发送中…")
 
         def work():
             try:
-                result = api("/api/voice/send", "POST", payload, timeout=120)
+                api("/api/voice/send", "POST", payload, timeout=120)
                 mode = "插话" if payload["mode"] == "steer" else "队列"
-                self.event_queue.put(("sent", "已发送（{}）到会话 {}".format(mode, payload["session_id"][:14])))
+                self._events.emit("sent", "已发送（{}）到 {}".format(mode, payload["session_id"][:14]))
             except Exception as error:  # noqa: BLE001
-                self.event_queue.put(("error", "发送失败：" + str(error)[:140]))
+                self._events.emit("error", "发送失败：" + str(error)[:140])
         threading.Thread(target=work, daemon=True).start()
-
-    def close(self) -> None:
-        try:
-            if self.recording:
-                self.stop_recording()
-            self._save_session_texts()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            self.root.destroy()
-        except tk.TclError:
-            pass
 
 
 def _pid_path():
@@ -584,18 +1013,19 @@ def main(argv: list[str] | None = None) -> int:
             pid_file.write_text(str(os.getpid()), encoding="utf-8")
     except OSError:
         pid_file = None
+    app = QApplication(sys.argv[:1])
+    app.setStyle("Fusion")
+    app.setFont(QFont("Microsoft YaHei UI", 10))
+    window = VoiceWindow()
+    window.show()
     try:
-        root = tk.Tk()
-        root.title("DSH 语音输入")
-        VoiceWindow(root)
-        root.mainloop()
+        return app.exec()
     finally:
         try:
             if pid_file is not None and pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
                 pid_file.unlink()
         except OSError:
             pass
-    return 0
 
 
 if __name__ == "__main__":

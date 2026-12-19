@@ -4638,6 +4638,13 @@ def main(argv: list[str] | None = None) -> int:
     threading.Thread(target=_autostart_dsh_web, args=(service,), daemon=True,
                      name="dsh-web-autostart").start()
 
+    try:
+        _pid_file = locations().state / "panel.pid"
+        _pid_file.parent.mkdir(parents=True, exist_ok=True)
+        _pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
     if os.name == "nt" and os.environ.get("DSH_NO_TRAY", "0") != "1":
         try:
             from .tray_app import ensure_tray
@@ -4652,6 +4659,12 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            _pid_file = locations().state / "panel.pid"
+            if _pid_file.is_file() and _pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                _pid_file.unlink()
+        except Exception:  # noqa: BLE001
+            pass
         # Detach observers; native Web tasks outlive the panel connection.
         service.shutdown()
     return 0

@@ -70,5 +70,6 @@ capabilities 的目录信息不证明工具已被 Agent 实际调用。区分配
 ## 语音输入与托盘（面板侧，2.0.3+）
 
 - 托盘/语音窗口是桌面客户端（`python main.py tray` / `voice`），面板启动时自动拉起托盘（`DSH_NO_TRAY=1` 关闭）。
-- 语音消息通过面板 `/api/voice/send` 发到指定会话，`mode=queue|steer`；消息块顺序：【附加要求】【目标】【计划】【原话】【整理】。**原话始终保留**，整理只去口水词/纠错。
-- 语音识别用 DSH 自带 `speech/transcribe`（sensevoice-local，16k 单声道 PCM16 WAV，单段 ≤120 秒）。超长会自动分段拼接。
+- 语音消息通过面板 `/api/voice/send` 发到指定会话，`mode=queue|steer`；消息块顺序：【附加要求】【原话】【整理】（旧的可选【目标】【计划】字段已从语音界面移除）。**原话始终保留**，整理只去口水词/纠错。
+- 语音识别用 DSH 自带 `speech/transcribe`（sensevoice-local，16k 单声道 PCM16 WAV，单段 ≤120 秒）。客户端按能量 VAD 分段（每段 ≤100 秒），带实时波形、麦克风设备选择、转写/整理进度与耗时；单段转写超时 60 秒。
+- 置顶由托盘右键“语音窗口置顶”控制（写入 voice-settings.json，窗口实时同步）；托盘退出项是“退出全部程序（MCP+面板+语音）”，不单独退出托盘。
