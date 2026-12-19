@@ -259,7 +259,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     _write_pid("tray.pid", os.getpid())
 
-    assets = _icon_assets()
     state = {"value": snapshot(), "icon": None, "op": "", "topmost": _topmost_from_disk()}
     stop = threading.Event()
 
@@ -406,28 +405,28 @@ def main(argv: list[str] | None = None) -> int:
         panel_text = ("面板：运行中 · 活动任务 {}".format(snap["active"]) if snap["panel"]
                       else "面板：未连接")
         if op == "starting":
-            mcp_item = MenuItem("MCP 服务正在启动…", None, enabled=False, icon=assets["power"])
+            mcp_item = MenuItem("MCP 服务正在启动…", None, enabled=False)
         elif op == "stopping":
-            mcp_item = MenuItem("MCP 服务正在停止…", None, enabled=False, icon=assets["power"])
+            mcp_item = MenuItem("MCP 服务正在停止…", None, enabled=False)
         elif mcp_online:
-            mcp_item = MenuItem("停止 MCP 服务", stop_mcp, icon=assets["power"])
+            mcp_item = MenuItem("停止 MCP 服务", stop_mcp)
         else:
-            mcp_item = MenuItem("启动 MCP 服务", start_mcp, icon=assets["power"])
+            mcp_item = MenuItem("启动 MCP 服务", start_mcp)
         items = [
             MenuItem(mcp_text, None, enabled=False),
             MenuItem(web_text, None, enabled=False),
             MenuItem(panel_text, None, enabled=False),
             Menu.SEPARATOR,
-            MenuItem("打开控制面板", open_panel, default=True, icon=assets["panel"]),
-            MenuItem("语音输入…", voice_input, icon=assets["mic"]),
+            MenuItem("打开控制面板", open_panel, default=True),
+            MenuItem("语音输入…", voice_input),
             MenuItem("语音窗口置顶", toggle_topmost,
-                     checked=lambda _item: bool(state["topmost"]), icon=assets["pin"]),
+                     checked=lambda _item: bool(state["topmost"])),
             Menu.SEPARATOR,
             mcp_item,
         ]
         if mcp_online and snap["active"] > 0 and not op:
-            items.append(MenuItem("强制停止 MCP（仅断开观察）", force_stop_mcp, icon=assets["power"]))
-        items += [Menu.SEPARATOR, MenuItem("退出全部程序…", exit_all, icon=assets["exit"])]
+            items.append(MenuItem("强制停止 MCP（仅断开观察）", force_stop_mcp))
+        items += [Menu.SEPARATOR, MenuItem("退出全部程序…", exit_all)]
         return Menu(*items)
 
     icon = pystray.Icon("dsh-mcp-bridge", _icon_image(), "DSH MCP Bridge", build_menu())
