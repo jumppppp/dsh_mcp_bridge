@@ -1901,6 +1901,22 @@ def create_app(service: BridgeService | None = None) -> Flask:
         return jsonify({"path": str(voice.history_path()), "exists": voice.history_path().is_file(),
                         "items": voice.read_history(limit)})
 
+    @app.get("/api/voice/draft")
+    def voice_draft_route() -> Response:
+        from ..core import voice
+
+        draft = voice.load_draft()
+        return jsonify({"path": str(voice.draft_path()),
+                        "exists": bool(draft), "draft": draft})
+
+    @app.delete("/api/voice/draft")
+    def voice_draft_delete_route() -> Response:
+        from ..core import voice
+
+        voice.clear_draft()
+        _record_call("voice_draft_clear", "local", {})
+        return jsonify({"cleared": True})
+
     @app.get("/api/voice/llm/models")
     def voice_llm_models_route() -> Response:
         from ..core import voice
@@ -4019,11 +4035,12 @@ async function toggleCallback(name){
 
 async function renderVoice(){
   if(view !== "voice") return;
-  const [settings, catalog, history, log] = await Promise.all([
+  const [settings, catalog, history, log, draft] = await Promise.all([
     api("/api/voice/settings"),
     api("/api/voice/llm/models").catch(e => ({ok: false, error: e.message, models: []})),
     api("/api/voice/history?limit=100").catch(() => ({items: []})),
     api("/api/voice/log?lines=150").catch(() => ({lines: []})),
+    api("/api/voice/draft").catch(() => ({exists: false, draft: {}})),
   ]);
   const llm = settings.llm || {}, win = settings.window || {};
   const language = settings.language || "auto";
@@ -4085,7 +4102,7 @@ async function renderVoice(){
           <option value="fork" ${((settings.task_optimizer || {}).mode === "fork") ? "selected" : ""}>会话分支 fork（继承完整上下文，慢/只能归档）</option>
         </select><span class="hint">fork 继承当前会话 preset 与工具链，耗时和 token 成本更高；DSH 无删除会话 API，只能归档。</span></div>
         <div class="field"><label>上下文对话条数</label><input id="vOptMsgs" type="number" min="1" max="30" value="${esc((settings.task_optimizer || {}).context_messages ?? 8)}"></div>
-        <div class="field"><label>上下文最大字符数</label><input id="vOptChars" type="number" min="1000" max="30000" step="500" value="${esc((settings.task_optimizer || {}).max_context_chars ?? 8000)}"></div>
+        <div class="field"><label>上下文最大字符数</label><input id="vOptChars" type="number" min="1000" step="500" value="${esc((settings.task_optimizer || {}).max_context_chars ?? 32000)}"></div>
         <div class="field"><label>读取的工作区文件（逗号分隔）</label><input id="vOptFiles" value="${esc(((settings.task_optimizer || {}).workspace_files || []).join(", "))}"></div>
       </div>
       <div class="field"><label>任务优化系统提示词（可修改）</label><textarea id="vOptPrompt" style="min-height:140px">${esc((settings.task_optimizer || {}).system_prompt || "")}</textarea></div>
@@ -4112,12 +4129,21 @@ async function renderVoice(){
       <pre class="code" id="vLlmTestResult" style="white-space:pre-wrap;min-height:64px;margin-top:10px">点“测试选中模型效果”可查看是否采用、tokens/s、耗时与整理结果。</pre>
     </div></div>
 
+    ${draft.exists ? `<div class="panel"><h2>本地草稿（异常恢复） <span class="muted small">${esc(draft.path || "")}</span></h2><div class="body">
+      <p class="small">保存于 ${esc(draft.draft?.saved_at || "未知时间")} · 会话 ${esc(draft.draft?.session_title || draft.draft?.session_id || "—")} · 原话 ${(draft.draft?.original || "").length} 字 / 整理 ${(draft.draft?.cleaned || "").length} 字 / 优化 ${(draft.draft?.optimized_prompt || "").length} 字</p>
+      <pre class="code" style="white-space:pre-wrap;max-height:220px;margin-top:8px">${esc((draft.draft?.original || "") + "\n\n--- 整理 ---\n" + (draft.draft?.cleaned || "") + "\n\n--- 优化提示词 ---\n" + (draft.draft?.optimized_prompt || ""))}</pre>
+      <div class="row"><button id="vDraftClear" type="button">清除本地草稿</button><span class="muted small">语音窗口重开时会询问是否恢复；草稿不会自动发送。</span></div>
+    </div></div>` : ""}
     <div class="panel"><h2>语音输入记录 <span class="muted small">${esc(history.path || "")} · 最新在上</span></h2><div class="body flush">
       <table><thead><tr><th>时间</th><th>工作区</th><th>会话</th><th>模式</th><th class="c">发送</th><th>内容</th></tr></thead>
       <tbody>${histRows || '<tr><td colspan="6" class="empty">暂无语音发送记录；在语音窗口点“发送”后会记录时间、工作区、会话、结果与内容。</td></tr>'}</tbody></table>
     </div></div>
 
     <div class="panel log-panel"><h2>语音日志 <span class="muted small">${esc(log.path || "")}</span></h2><div class="body"><div class="log">${esc(logText)}</div></div></div>`;
+  if($("vDraftClear")) $("vDraftClear").onclick = async () => {
+    try { await api("/api/voice/draft", {method: "DELETE"}); toast("本地草稿已清除"); await renderVoice(); }
+    catch(error) { if(error.name === "StaleView") return; toast("清除失败：" + error.message, true); }
+  };
   $("vRefreshModels").onclick = () => {
     if(confirm("重新读取本地模型并刷新页面？未保存的修改会丢失。")) renderVoice();
   };
@@ -4141,7 +4167,7 @@ async function renderVoice(){
         enabled: $("vOptEnabled").checked,
         mode: $("vOptMode").value,
         context_messages: Math.min(30, Math.max(1, Number($("vOptMsgs").value) || 8)),
-        max_context_chars: Math.min(30000, Math.max(1000, Number($("vOptChars").value) || 8000)),
+        max_context_chars: Math.max(1000, Number($("vOptChars").value) || 32000),
         workspace_files: $("vOptFiles").value.split(",").map(s => s.trim()).filter(Boolean),
         system_prompt: $("vOptPrompt").value.trim(),
       },

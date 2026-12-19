@@ -86,7 +86,7 @@ DEFAULT_SETTINGS = {
         "mode": "isolated",
         "system_prompt": DEFAULT_TASK_OPTIMIZER_PROMPT,
         "context_messages": 8,
-        "max_context_chars": 8000,
+        "max_context_chars": 32000,
         "workspace_files": ["README.md", "AGENTS.md", "pyproject.toml", "package.json"],
     },
     "llm": {
@@ -147,6 +147,41 @@ def history_path() -> Path:
     return _state_dir() / "voice-history.jsonl"
 
 
+def draft_path() -> Path:
+    return _state_dir() / "voice-draft.json"
+
+
+def save_draft(record: dict) -> None:
+    """Write the current voice draft atomically (last good state, crash recovery)."""
+    try:
+        path = draft_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        payload.update(record or {})
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def load_draft() -> dict:
+    try:
+        value = json.loads(draft_path().read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def clear_draft() -> None:
+    try:
+        path = draft_path()
+        if path.is_file():
+            path.unlink()
+    except OSError:
+        pass
+
+
 def append_history(record: dict) -> None:
     """Append one voice-input/send record to state/voice-history.jsonl."""
     try:
@@ -197,7 +232,7 @@ def _safe_context_text(text: str, limit: int = 2000) -> str:
 def collect_workspace_context(cwd: str, settings: dict | None = None) -> dict:
     """Read a small, bounded, redacted context bundle from a workspace (read-only)."""
     cfg = (settings or {}).get("task_optimizer") or {}
-    max_total = max(1000, min(30000, int(cfg.get("max_context_chars", 8000))))
+    max_total = max(1000, int(cfg.get("max_context_chars", 32000) or 32000))
     files = [str(x) for x in (cfg.get("workspace_files") or [])][:12]
     root = Path(cwd or "")
     snippets = []

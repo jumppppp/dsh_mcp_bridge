@@ -25,6 +25,11 @@ import time
 import urllib.request
 import wave
 import zlib
+
+try:
+    from ..core.voice import clear_draft, load_draft, save_draft
+except Exception:  # noqa: BLE001
+    clear_draft = load_draft = save_draft = lambda *a, **k: None
 from urllib.error import HTTPError, URLError
 
 from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal, QObject
@@ -581,6 +586,7 @@ class VoiceWindow(QWidget):
         self._events.connect(self._on_event)
         self._apply_settings()
         self.ball = FloatingBall(self)
+        self._restore_draft()
         self._load_devices()
         self._load_sessions()
         self._load_catalog()
@@ -773,6 +779,15 @@ class VoiceWindow(QWidget):
         head.addWidget(self.dot)
         head.addWidget(_label("DSH 语音输入", TEXT, 13, True))
         head.addStretch(1)
+        head.addWidget(_label("透明度", MUTED, 10))
+        self.alpha_slider = QSlider(Qt.Horizontal)
+        self.alpha_slider.setRange(45, 100)
+        self.alpha_slider.setFixedWidth(72)
+        self.alpha_slider.setCursor(Qt.PointingHandCursor)
+        self.alpha_slider.setToolTip("窗口背景透明度")
+        self.alpha_slider.valueChanged.connect(self._apply_alpha)
+        self.alpha_slider.sliderReleased.connect(self._remember_window)
+        head.addWidget(self.alpha_slider)
         self.pin_btn = QPushButton("置顶")
         self.pin_btn.setCheckable(True)
         self.pin_btn.setChecked(self.top_var)
@@ -977,27 +992,11 @@ class VoiceWindow(QWidget):
         self.result_card.setVisible(False)
         layout.addWidget(self.result_card, 1)
 
-        # footer
-        foot = QHBoxLayout()
-        foot.setSpacing(8)
-        foot.addWidget(_label("透明度", MUTED, 11))
-        self.alpha_slider = QSlider(Qt.Horizontal)
-        self.alpha_slider.setRange(45, 100)
-        self.alpha_slider.setFixedWidth(88)
-        self.alpha_slider.setCursor(Qt.PointingHandCursor)
-        self.alpha_slider.valueChanged.connect(self._apply_alpha)
-        self.alpha_slider.sliderReleased.connect(self._remember_window)
-        foot.addWidget(self.alpha_slider)
-        foot.addStretch(1)
-        self.clear_btn = QPushButton("清空")
-        self.clear_btn.setFixedSize(60, 34)
-        self.clear_btn.setCursor(Qt.PointingHandCursor)
-        self.clear_btn.setToolTip("清除原话和整理结果（下次录音会继续追加）")
-        self.clear_btn.setStyleSheet(
-            "QPushButton { color:#CBD5E1; background:transparent; border:1px solid #334155; border-radius:9px;"
-            " font-size:12px; }"
-            "QPushButton:hover { color:#FCA5A5; border-color:#EF4444; background:rgba(239,68,68,0.10); }")
-        self.clear_btn.clicked.connect(self.clear_results)
+        # footer: action row + send row
+        self.action_row = QHBoxLayout()
+        self.action_row.setSpacing(8)
+        self.action_row.addStretch(1)
+
         self.optimize_btn = QPushButton("优化")
         self.optimize_btn.setFixedSize(58, 34)
         self.optimize_btn.setCursor(Qt.PointingHandCursor)
@@ -1008,52 +1007,63 @@ class VoiceWindow(QWidget):
             "QPushButton:hover { background:rgba(245,158,11,0.22); color:#FEF3C7; }"
             "QPushButton:disabled { color:#64748B; border-color:#334155; background:transparent; }")
         self.optimize_btn.clicked.connect(self.optimize_task)
-        self.reopt_btn = QPushButton("重新整理")
-        self.reopt_btn.setFixedSize(84, 34)
-        self.reopt_btn.setCursor(Qt.PointingHandCursor)
-        self.reopt_btn.setToolTip("把当前全部原话重新交给规则+小模型整理，替换下方整理结果（不会修改原话）")
-        self.reopt_btn.setStyleSheet(
-            "QPushButton { color:#BFDBFE; background:rgba(59,130,246,0.12); border:1px solid #3B82F6;"
-            " border-radius:9px; font-size:12px; }"
-            "QPushButton:hover { background:rgba(59,130,246,0.24); color:#EFF6FF; }"
-            "QPushButton:disabled { color:#64748B; border-color:#334155; background:transparent; }")
-        self.reopt_btn.clicked.connect(self.reoptimize_all)
-        self.send_opt_btn = QPushButton("发送优化内容")
-        self.send_opt_btn.setFixedSize(112, 34)
+        self.action_row.addWidget(self.optimize_btn)
+
+        self.send_opt_btn = QPushButton("发送优化")
+        self.send_opt_btn.setFixedSize(84, 34)
         self.send_opt_btn.setCursor(Qt.PointingHandCursor)
-        self.send_opt_btn.setToolTip("把【优化后的任务提示词】作为【优化任务】字段，连同原话/整理一起发送")
+        self.send_opt_btn.setToolTip("发送【附加要求】【原话】【整理】【优化任务】")
         self.send_opt_btn.setStyleSheet(
             "QPushButton { color:#FEF3C7; background:#B45309; border:none; border-radius:9px;"
             " font-size:12px; font-weight:600; }"
             "QPushButton:hover { background:#92400E; }"
             "QPushButton:disabled { background:#1F2937; color:#64748B; }")
         self.send_opt_btn.clicked.connect(self.send_optimized)
+        self.action_row.addWidget(self.send_opt_btn)
+
+        self.reopt_btn = QPushButton("重新整理")
+        self.reopt_btn.setFixedSize(78, 34)
+        self.reopt_btn.setCursor(Qt.PointingHandCursor)
+        self.reopt_btn.setToolTip("把当前全部原话重新交给规则+小模型整理，替换整理结果（不改原话）")
+        self.reopt_btn.setStyleSheet(
+            "QPushButton { color:#BFDBFE; background:rgba(59,130,246,0.12); border:1px solid #3B82F6;"
+            " border-radius:9px; font-size:12px; }"
+            "QPushButton:hover { background:rgba(59,130,246,0.24); color:#EFF6FF; }"
+            "QPushButton:disabled { color:#64748B; border-color:#334155; background:transparent; }")
+        self.reopt_btn.clicked.connect(self.reoptimize_all)
+        self.action_row.addWidget(self.reopt_btn)
+
+        self.clear_btn = QPushButton("清空")
+        self.clear_btn.setFixedSize(58, 34)
+        self.clear_btn.setCursor(Qt.PointingHandCursor)
+        self.clear_btn.setToolTip("清除原话、整理、优化预览和本地草稿")
+        self.clear_btn.setStyleSheet(
+            "QPushButton { color:#CBD5E1; background:transparent; border:1px solid #334155; border-radius:9px;"
+            " font-size:12px; }"
+            "QPushButton:hover { color:#FCA5A5; border-color:#EF4444; background:rgba(239,68,68,0.10); }")
+        self.clear_btn.clicked.connect(self.clear_results)
+        self.action_row.addWidget(self.clear_btn)
+        self.action_row.addStretch(1)
+
         self.send_row = QHBoxLayout()
         self.send_row.addStretch(1)
-        self.send_row.addWidget(self.send_opt_btn)
-        self.send_row.addSpacing(6)
         self.send_btn = QPushButton("发送整理")
-        self.send_btn.setFixedSize(92, 34)
+        self.send_btn.setFixedSize(180, 36)
         self.send_btn.setCursor(Qt.PointingHandCursor)
         self.send_btn.setToolTip("发送【附加要求】【原话】【整理】")
         self.send_btn.setStyleSheet(
-            "QPushButton { color:white; background:#16A34A; border:none; border-radius:9px;"
+            "QPushButton { color:white; background:#16A34A; border:none; border-radius:10px;"
             " font-size:13px; font-weight:600; }"
             "QPushButton:hover { background:#15803D; }"
             "QPushButton:disabled { background:#1F2937; color:#64748B; }")
         self.send_btn.clicked.connect(self.send)
         self.send_row.addWidget(self.send_btn)
+        self.send_row.addStretch(1)
         self.size_grip = QSizeGrip(self)
         self.size_grip.setFixedSize(16, 16)
         self.size_grip.setToolTip("拖动调整窗口大小；窗口及结果框均可拉伸")
         self.send_row.addWidget(self.size_grip, 0, Qt.AlignmentFlag.AlignBottom)
-        self.action_row = QHBoxLayout()
-        self.action_row.setSpacing(8)
-        self.action_row.addStretch(1)
-        self.action_row.addWidget(self.optimize_btn)
-        self.action_row.addWidget(self.reopt_btn)
-        self.action_row.addWidget(self.clear_btn)
-        layout.addLayout(foot)
+
         layout.addLayout(self.action_row)
         layout.addLayout(self.send_row)
 
@@ -1217,6 +1227,7 @@ class VoiceWindow(QWidget):
         try:
             if getattr(self, "recording", False):
                 self.stop_recording()
+            self._save_draft()
             self._save_session_texts()
             if hasattr(self, "ball"):
                 self.ball.close()
@@ -1342,7 +1353,91 @@ class VoiceWindow(QWidget):
         plans = self.settings.get("session_plans") or {}
         self.prompt_edit.setPlainText(prompts.get(sid, self.settings.get("global_prompt") or ""))
 
+    def _restore_draft(self) -> None:
+        """Offer to restore the last draft after a restart/crash (no auto-send)."""
+        draft = load_draft()
+        if not isinstance(draft, dict) or not draft:
+            return
+        original = str(draft.get("original") or "")
+        cleaned = str(draft.get("cleaned") or "")
+        prompt = str(draft.get("optimized_prompt") or "")
+        if not (original.strip() or cleaned.strip() or prompt.strip()):
+            return
+        title = str(draft.get("session_title") or draft.get("session_id") or "未知会话")
+        saved_at = str(draft.get("saved_at") or "未知时间")
+        try:
+            answer = QMessageBox.question(
+                self, "恢复上次语音草稿",
+                "检测到上次未完成的语音草稿（保存于 {}）。\n\n"
+                "目标会话：{}\n原话 {} 字 / 整理 {} 字 / 优化提示词 {} 字。\n\n"
+                "是否恢复？（不会自动发送）".format(
+                    saved_at, title[:48], len(original), len(cleaned), len(prompt)),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes)
+        except Exception:  # noqa: BLE001
+            answer = QMessageBox.StandardButton.No
+        if answer != QMessageBox.StandardButton.Yes:
+            clear_draft()
+            return
+        self._draft_restored = {
+            "session_id": str(draft.get("session_id") or ""),
+            "workspace": str(draft.get("workspace") or ""),
+        }
+        try:
+            sid = self._draft_restored["session_id"]
+            if sid:
+                for i in range(self.session_box.count()):
+                    if str(self.session_box.itemData(i) or "") == sid:
+                        self.session_box.setCurrentIndex(i)
+                        break
+        except Exception:  # noqa: BLE001
+            pass
+        self._orig_base = original
+        self._opt_base = cleaned
+        self._recorded_at = str(draft.get("recorded_at") or "")
+        self._set_results(original, cleaned)
+        if prompt:
+            self._optimized_prompt = prompt
+            if not hasattr(self, "optimized_prompt_view"):
+                self.optimized_prompt_view = QPlainTextEdit()
+                self.optimized_prompt_view.setReadOnly(True)
+                self.optimized_prompt_view.setMinimumHeight(120)
+                self.result_card.layout().addWidget(_label("优化后的任务提示词（预览）", "#FBBF24", 11))
+                self.result_card.layout().addWidget(self.optimized_prompt_view)
+            self.optimized_prompt_view.setPlainText(prompt)
+        self.result_card.setVisible(True)
+        self._flash("已恢复上次草稿（{}），请核对后再发送".format(saved_at))
+        self._relayout()
+
+    def _save_draft(self) -> None:
+        """Persist the last editable voice state for crash recovery (never auto-sends)."""
+        try:
+            sid = str((self.current_session or {}).get("session_id") or "")
+            original = self.original_edit.toPlainText()
+            cleaned = self.optimized_edit.toPlainText()
+            optimized_prompt = str(getattr(self, "_optimized_prompt", "") or "")
+            if hasattr(self, "optimized_prompt_view"):
+                optimized_prompt = self.optimized_prompt_view.toPlainText()
+            if not (sid or original.strip() or cleaned.strip() or optimized_prompt.strip()):
+                clear_draft()
+                return
+            save_draft({
+                "session_id": sid,
+                "session_title": str((self.current_session or {}).get("title") or ""),
+                "workspace": str((self.current_session or {}).get("cwd") or ""),
+                "original": original,
+                "cleaned": cleaned,
+                "optimized_prompt": optimized_prompt,
+                "prompt": self.prompt_edit.toPlainText(),
+                "mode": "steer" if self.steer_btn.isChecked() else "queue",
+                "llm_enabled": bool(self.llm_check.isChecked()),
+                "recorded_at": str(getattr(self, "_recorded_at", "") or ""),
+            })
+        except Exception:  # noqa: BLE001
+            pass
+
     def _save_session_texts(self) -> None:
+        self._save_draft()
         self.settings["mode"] = "steer" if self.steer_btn.isChecked() else "queue"
         self.settings.setdefault("llm", {})["enabled"] = bool(self.llm_check.isChecked())
         if self.current_session:
@@ -1357,6 +1452,7 @@ class VoiceWindow(QWidget):
         self._flash("已保存为全局默认提示词")
 
     def clear_results(self) -> None:
+        clear_draft()
         self._orig_base = ""
         self._opt_base = ""
         self.transcript_parts = []
@@ -1870,11 +1966,11 @@ class VoiceWindow(QWidget):
                     optimized_chars=len(str(result.get("optimized") or "")),
                     seconds=round(time.time() - getattr(self, "_optimize_start", time.time()), 2))
         self._user_sized = False
-        self._user_sized = False
         new_original = str(result.get("original") or "")
         new_optimized = str(result.get("optimized") or result.get("cleaned") or "")
         self._set_results(self._combine(self._orig_base, new_original),
                           self._combine(self._opt_base, new_optimized))
+        self._save_draft()
         self.result_card.setVisible(True)
         self._relayout()
         notes = []
@@ -2029,7 +2125,7 @@ class VoiceWindow(QWidget):
             self.result_card.layout().addWidget(_label("优化后的任务提示词（预览）", "#FBBF24", 11))
             self.result_card.layout().addWidget(self.optimized_prompt_view)
         self.optimized_prompt_view.setPlainText(final)
-        self._user_sized = False
+        self._save_draft()
         self._user_sized = False
         self.result_card.setVisible(True)
         context = result.get("context") or {}
@@ -2110,6 +2206,7 @@ class VoiceWindow(QWidget):
             try:
                 api("/api/voice/send", "POST", payload, timeout=120)
                 _client_log("send_optimized", ok=True, session_id=payload["session_id"], chars=len(preview))
+                clear_draft()
                 self._events.emit("sent", {"message": "已发送优化内容（{}）".format(
                     "插话" if mode == "steer" else "队列"),
                     "fingerprint": json.dumps(payload, ensure_ascii=False, sort_keys=True),
@@ -2165,6 +2262,7 @@ class VoiceWindow(QWidget):
                 mode = "插话" if payload["mode"] == "steer" else "队列"
                 _client_log("send_client", ok=True, session_id=payload["session_id"], mode=payload["mode"],
                             chars=len(original) + len(optimized))
+                clear_draft()
                 self._events.emit("sent", {"message": "已发送（{}）到 {}".format(mode, payload["session_id"][:14]),
                                           "fingerprint": fingerprint, "sid": payload["session_id"]})
             except Exception as error:  # noqa: BLE001
