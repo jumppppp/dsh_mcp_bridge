@@ -1354,6 +1354,63 @@ class VoiceWindow(QWidget):
         self._user_sized = False
         self._relayout()
 
+    def reveal_to_front(self) -> None:
+        """Bring the voice window above other apps, even when not pinned always-on-top."""
+        try:
+            if not self.isVisible():
+                self.restore_from_ball()
+            else:
+                self.showNormal()
+                self.show()
+                self.raise_()
+                self.activateWindow()
+            # Temporary top-most guarantees the window is visibly raised even when
+            # Windows blocks SetForegroundWindow from a background process.
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            try:
+                import ctypes
+                from ctypes import wintypes
+                user32 = ctypes.windll.user32
+                kernel32 = ctypes.windll.kernel32
+                hwnd = int(self.winId())
+                fg = user32.GetForegroundWindow()
+                target_pid = wintypes.DWORD()
+                fg_pid = wintypes.DWORD()
+                target_tid = user32.GetWindowThreadProcessId(hwnd, ctypes.byref(target_pid))
+                fg_tid = user32.GetWindowThreadProcessId(fg, ctypes.byref(fg_pid))
+                current = kernel32.GetCurrentThreadId()
+                attached = []
+                for tid in {target_tid, fg_tid}:
+                    if tid and tid != current and user32.AttachThreadInput(current, tid, True):
+                        attached.append(tid)
+                try:
+                    user32.keybd_event(0x12, 0, 0, 0)
+                    user32.ShowWindow(hwnd, 9)
+                    user32.BringWindowToTop(hwnd)
+                    user32.SetForegroundWindow(hwnd)
+                    user32.SetFocus(hwnd)
+                    user32.keybd_event(0x12, 0, 2, 0)
+                finally:
+                    for tid in attached:
+                        user32.AttachThreadInput(current, tid, False)
+            except Exception:  # noqa: BLE001
+                pass
+            QTimer.singleShot(1500, self._restore_reveal_topmost)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _restore_reveal_topmost(self) -> None:
+        try:
+            if not self.isVisible():
+                return
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, bool(self.top_var))
+            self.show()
+        except Exception:  # noqa: BLE001
+            pass
+
     def _ball_activated(self) -> None:
         if self.mic.mode == "busy":
             self.restore_from_ball()
@@ -1942,21 +1999,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 if kernel32.WaitForSingleObject(reveal_event, 0) == 0:
                     _client_log("reveal_from_tray", pid=os.getpid())
-                    window.showNormal()
-                    window.show()
-                    window.raise_()
-                    window.activateWindow()
-                    try:
-                        user32 = ctypes.windll.user32
-                        hwnd = int(window.winId())
-                        user32.ShowWindow(hwnd, 9)
-                        user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
-                        user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
-                        user32.SetForegroundWindow(hwnd)
-                        user32.keybd_event(0x12, 0, 0, 0)
-                        user32.keybd_event(0x12, 0, 2, 0)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    window.reveal_to_front()
             except Exception:  # noqa: BLE001
                 pass
         reveal_timer.timeout.connect(_check_reveal)
