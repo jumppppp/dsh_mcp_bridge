@@ -530,7 +530,7 @@ class VoiceWindow(QWidget):
         payload = dict(self.settings)
         fresh = None
         try:
-            fresh = api("/api/voice/settings")
+            fresh = api("/api/voice/settings", timeout=2.0)
         except Exception:  # noqa: BLE001
             fresh = None
         if isinstance(fresh, dict):
@@ -568,7 +568,7 @@ class VoiceWindow(QWidget):
                 except (TypeError, ValueError):
                     pass
         try:
-            api("/api/voice/settings", "PUT", payload)
+            api("/api/voice/settings", "PUT", payload, timeout=2.0)
             self._global_prompt_dirty = False
         except Exception:  # noqa: BLE001
             pass
@@ -1073,14 +1073,24 @@ class VoiceWindow(QWidget):
 
     def closeEvent(self, event) -> None:
         try:
-            if self.recording:
+            if getattr(self, "recording", False):
                 self.stop_recording()
             self._save_session_texts()
             if hasattr(self, "ball"):
                 self.ball.close()
         except Exception:  # noqa: BLE001
             pass
+        try:
+            self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, True)
+        except Exception:  # noqa: BLE001
+            pass
         super().closeEvent(event)
+        _client_log("close", pid=os.getpid())
+        app = QApplication.instance()
+        if app is not None:
+            # Qt.Tool windows do not trigger lastWindowClosed/quit automatically;
+            # without this the process stayed alive with a hidden window (ghost pid).
+            QTimer.singleShot(0, app.quit)
 
     # -- sessions -------------------------------------------------------
     def _load_sessions(self) -> None:
@@ -1785,6 +1795,7 @@ def main(argv: list[str] | None = None) -> int:
     except OSError:
         pid_file = None
     app = QApplication(sys.argv[:1])
+    app.setQuitOnLastWindowClosed(True)
     app.setStyle("Fusion")
     app.setFont(QFont("Microsoft YaHei UI", 10))
     window = VoiceWindow()

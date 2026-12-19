@@ -165,3 +165,10 @@ python -B tests/live_v2_acceptance.py --transport http
 - 日志：`reoptimize_client`（started、chars、use_llm；完成 ok、optimized_chars、llm_used、llm_error、seconds）；服务端 optimize/llm_attempt 照常记录。
 - 实测：两段累计原话 `第一段
 第二段` 重新整理，payload 为完整原话，原话不变，整理被整体替换；按钮顺序为 重新整理 / 清空 / 发送。
+
+
+### 2.0.9 托盘双击/关闭（维护要点）
+
+- `tray_app.py`：`MenuItem("语音输入…", voice_input, default=True)`；`打开控制面板` 去掉 default。新增 `_pid_has_visible_window(pid)`（ctypes EnumWindows + IsWindowVisible + GetWindowThreadProcessId）；`ensure_voice()` 在 pid 存活但无可见窗口时 SIGTERM + 清理 pid + 重启。
+- `voice_client.py`：`closeEvent` 设置 `WA_QuitOnClose=True` 后 `super()`，再 `QTimer.singleShot(0, app.quit)`；`main()` 设 `app.setQuitOnLastWindowClosed(True)`；`_save_settings` GET/PUT timeout=2.0；日志 `close`。
+- 根因：VoiceWindow / FloatingBall 使用 `Qt.Tool`，`WA_QuitOnClose` 默认 false，Qt 关闭 Tool 窗口不会退出事件循环；面板不可达时同步 GET/PUT 还会阻塞 30s。两者叠加造成“窗口已关但 voice.pid 还活着 → 托盘提示已在运行却看不到窗口”。用 `QTimer.singleShot(500, w.close)` + `app.exec()` 实测 0.51s 返回、rc=0；ghost pid 14000 检测 `has_visible_window=False`。

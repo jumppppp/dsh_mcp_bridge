@@ -174,10 +174,52 @@ def _spawn(args: list[str]) -> subprocess.Popen:
                             creationflags=flags, start_new_session=os.name != "nt")
 
 
+def _pid_has_visible_window(pid: int) -> bool:
+    if os.name != "nt":
+        return True
+    if pid <= 0:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        found = [False]
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        def callback(hwnd, lparam):
+            if user32.IsWindowVisible(hwnd):
+                owner = ctypes.c_ulong(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+                if owner.value == pid:
+                    found[0] = True
+                    return False
+            return True
+
+        user32.EnumWindows(callback, 0)
+        return found[0]
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def ensure_voice() -> bool:
     pid = _read_pid("voice.pid")
     if _pid_alive(pid):
-        return False
+        if _pid_has_visible_window(pid):
+            return False
+        # Ghost state: process alive but its window is closed/hidden (e.g. Qt.Tool
+        # close without quit, or close blocked on network). Replace it.
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:  # noqa: BLE001
+            pass
+        for _ in range(10):
+            time.sleep(0.1)
+            if not _pid_alive(pid):
+                break
+        try:
+            path = _state_dir() / "voice.pid"
+            if path.is_file() and _read_pid("voice.pid") == pid:
+                path.unlink()
+        except OSError:
+            pass
     _spawn([sys.executable, str(ROOT / "main.py"), "voice"])
     return True
 
@@ -406,8 +448,8 @@ def main(argv: list[str] | None = None) -> int:
             MenuItem(web_text, None, enabled=False),
             MenuItem(panel_text, None, enabled=False),
             Menu.SEPARATOR,
-            MenuItem("打开控制面板", open_panel, default=True),
-            MenuItem("语音输入…", voice_input),            Menu.SEPARATOR,
+            MenuItem("打开控制面板", open_panel),
+            MenuItem("语音输入…", voice_input, default=True),            Menu.SEPARATOR,
             mcp_item,
         ]
         if mcp_online and snap["active"] > 0 and not op:
