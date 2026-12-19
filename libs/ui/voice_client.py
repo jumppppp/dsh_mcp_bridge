@@ -703,14 +703,20 @@ class VoiceWindow(QWidget):
             pass
         self.updateGeometry()
         result_visible = self.result_card.isVisible()
-        min_height = 660 if result_visible else 340
+        screen = self.screen() or QApplication.primaryScreen()
+        area = screen.availableGeometry() if screen is not None else None
+        # 窗口最高不超过可用屏幕高度的 90%
+        max_height = max(400, int(area.height() * 0.90)) if area is not None else 1_000_000
+        min_height = min(max_height, 660 if result_visible else 340)
         width = max(452, self.width() if self.isVisible() else 452)
-        hint_height = max(min_height, int(self.sizeHint().height()))
+        hint_height = min(max_height, max(min_height, int(self.sizeHint().height())))
         self._auto_resize = True
         try:
             self.setMinimumWidth(440)
+            self.setMaximumHeight(max_height)
             self.setMinimumHeight(min_height)
-            if not getattr(self, "_user_sized", False) or self.height() < min_height:
+            if (not getattr(self, "_user_sized", False)
+                    or self.height() < min_height or self.height() > max_height):
                 self.resize(width, hint_height)
                 self._last_auto_size = QSize(width, hint_height)
         finally:
