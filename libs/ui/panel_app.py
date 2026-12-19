@@ -1801,6 +1801,55 @@ def create_app(service: BridgeService | None = None) -> Flask:
         return jsonify({"path": str(voice.log_path()), "exists": voice.log_path().is_file(),
                         "lines": voice.read_log_lines(lines)})
 
+    @app.get("/api/voice/history")
+    def voice_history_route() -> Response:
+        from ..core import voice
+
+        try:
+            limit = int(request.args.get("limit", "100"))
+        except ValueError:
+            limit = 100
+        return jsonify({"path": str(voice.history_path()), "exists": voice.history_path().is_file(),
+                        "items": voice.read_history(limit)})
+
+    @app.get("/api/voice/llm/models")
+    def voice_llm_models_route() -> Response:
+        from ..core import voice
+
+        cfg = (voice.load_settings().get("llm") or {})
+        catalog = voice.ollama_catalog(str(cfg.get("base_url") or "http://127.0.0.1:11434"))
+        return jsonify({"base_url": cfg.get("base_url"), "selected": cfg.get("model") or "",
+                        "preferred": cfg.get("preferred") or [], **catalog})
+
+    @app.post("/api/voice/llm/test")
+    def voice_llm_test_route() -> Response:
+        from ..core import voice
+
+        payload = request.get_json(silent=True) or {}
+        model = str(payload.get("model") or "").strip()
+        text = str(payload.get("text") or "").strip() or (
+            "嗯那个我我想让这个 ke up 项目的 time 目录啊，就是那个呃，帮我看看有没有什么问题是吧。")
+        settings = voice.load_settings()
+        llm = dict(settings.get("llm") or {})
+        if model:
+            llm["model"] = model
+        llm["enabled"] = True
+        started = time.time()
+        try:
+            result = voice.optimize(text, "", use_llm=True,
+                                    settings={**settings, "llm": llm})
+        except Exception as error:  # noqa: BLE001
+            return _json_error("模型测试失败：" + str(error)[:200], 502)
+        return jsonify({
+            "ok": bool(result.get("llm_used")), "model": result.get("llm_model") or model,
+            "seconds": round(time.time() - started, 2),
+            "tokens_per_second": result.get("llm_tokens_per_second") or 0,
+            "eval_count": result.get("llm_eval_count") or 0,
+            "llm_error": result.get("llm_error") or "", "llm_used": bool(result.get("llm_used")),
+            "original": result.get("original"), "cleaned": result.get("cleaned"),
+            "optimized": result.get("optimized"),
+        })
+
     @app.post("/api/voice/send")
     def voice_send_route() -> Response:
         from ..core import voice
@@ -1818,11 +1867,36 @@ def create_app(service: BridgeService | None = None) -> Flask:
         if not message.strip():
             return _json_error("no content to send")
         try:
+            session = manager().get(sid)
+        except Exception:  # noqa: BLE001
+            session = {}
+        record = {
+            "recorded_at": str(payload.get("recorded_at") or ""),
+            "workspace": str(payload.get("workspace") or (session or {}).get("cwd") or ""),
+            "session_id": sid,
+            "session_title": str(payload.get("title") or (session or {}).get("name") or ""),
+            "mode": mode,
+            "prompt": str(payload.get("prompt") or ""),
+            "original": str(payload.get("original") or ""),
+            "optimized": str(payload.get("optimized") or ""),
+            "message": message,
+        }
+        try:
             value = service.call(manager().external.web_send(sid, message, mode), timeout=120)
         except Exception as error:  # noqa: BLE001
-            return _json_error(str(error)[:240], 502)
+            detail = str(error)[:400]
+            record.update({"success": False, "error": detail})
+            try:
+                voice.append_history(record)
+                voice.voice_log("send", ok=False, session_id=sid, mode=mode, chars=len(message),
+                                error=detail)
+            except Exception:  # noqa: BLE001
+                pass
+            return _json_error(detail, 502)
         _record_call("voice_send", sid, {"mode": mode, "chars": len(message)})
+        record.update({"success": True, "error": "", "status": (value or {}).get("status")})
         try:
+            voice.append_history(record)
             voice.voice_log("send", ok=True, session_id=sid, mode=mode, chars=len(message),
                             originals=len(str(payload.get("original") or "")),
                             optimized=len(str(payload.get("optimized") or "")))
@@ -3853,15 +3927,49 @@ async function toggleCallback(name){
 
 async function renderVoice(){
   if(view !== "voice") return;
-  const [settings, log] = await Promise.all([
+  const [settings, catalog, history, log] = await Promise.all([
     api("/api/voice/settings"),
+    api("/api/voice/llm/models").catch(e => ({ok: false, error: e.message, models: []})),
+    api("/api/voice/history?limit=100").catch(() => ({items: []})),
     api("/api/voice/log?lines=150").catch(() => ({lines: []})),
   ]);
   const llm = settings.llm || {}, win = settings.window || {};
   const language = settings.language || "auto";
   const langOptions = [["auto", "自动"], ["zh", "中文"], ["en", "English"], ["yue", "粤语"], ["ja", "日本語"], ["ko", "한국어"]]
     .map(([v, n]) => `<option value="${v}" ${language === v ? "selected" : ""}>${n}</option>`).join("");
+  const currentModel = llm.model || "";
+  const models = (catalog.models || []).slice().sort((a, b) => a.name.localeCompare(b.name));
+  const gb = n => n ? (n / 1e9).toFixed(1) + " GB" : "";
+  let modelOptions = '<option value="">自动选择（按首选列表）</option>' +
+    models.map(m => `<option value="${esc(m.name)}" ${m.name === currentModel ? "selected" : ""}>${esc(m.name)}${m.size ? " · " + gb(m.size) : ""}</option>`).join("");
+  if(currentModel && !models.some(m => m.name === currentModel))
+    modelOptions += `<option value="${esc(currentModel)}" selected>${esc(currentModel)}（不在当前本地列表）</option>`;
+  const modelHint = catalog.ok
+    ? `本地 Ollama 可达（${esc(catalog.base_url || "")}），发现 ${models.length} 个模型；刷新模型列表会重新读取，未保存修改会丢失`
+    : `无法连接 Ollama：${esc(catalog.error || "未知错误")}（请确认 Ollama 正在运行）`;
+  const wsName = w => { const s = String(w || "").replace(/\\/g, "/").replace(/\/$/, ""); return s.split("/").pop() || s; };
   const logText = (log.lines || []).length ? log.lines.join("\n") : "（暂无语音日志：完成一次录音转写/整理后这里会出现记录）";
+  const items = history.items || [];
+  const histRows = items.map(it => {
+    const ok = it.success !== false;
+    const when = [it.ts, it.recorded_at && it.recorded_at !== it.ts ? "说话 " + it.recorded_at : ""].filter(Boolean).join(" · ");
+    const shown = (it.optimized || it.original || it.message || "").replace(/\s+/g, " ").trim();
+    const detail = [
+      "原话：" + (it.original || ""),
+      "整理：" + (it.optimized || ""),
+      "附加提示词：" + (it.prompt || ""),
+      "实际消息：" + (it.message || ""),
+      it.error ? "错误：" + it.error : "",
+    ].filter(Boolean).join("\n");
+    return `<tr>
+      <td class="small">${esc(when)}</td>
+      <td class="small" title="${esc(it.workspace || "")}">${esc(wsName(it.workspace) || "—")}</td>
+      <td class="small" title="${esc(it.session_id || "")}">${esc(short(it.session_title || it.session_id || "—", 28))}</td>
+      <td class="small">${it.mode === "steer" ? "插话" : "队列"}</td>
+      <td class="c">${ok ? '<span class="pill completed">成功</span>' : '<span class="pill error">失败</span>'}</td>
+      <td class="small"><details><summary>${esc(short(shown || "（空）", 46))}</summary><pre class="code" style="white-space:pre-wrap;margin-top:6px;max-height:260px">${esc(detail)}</pre></details>${ok ? "" : `<div class="small" style="color:var(--err)">${esc(short(it.error || "", 160))}</div>`}</td>
+    </tr>`;
+  }).join("");
   $("view").innerHTML = `
     <div class="panel"><h2>语音输入设置 <span class="muted small">写入 data/state/voice-settings.json；提示词/模型下次打开语音窗口生效，置顶/透明度实时同步</span></h2><div class="body">
       <div class="field"><label>全局附加提示词（放在消息最前）</label><textarea id="vGlobalPrompt" style="min-height:76px">${esc(settings.global_prompt || "")}</textarea></div>
@@ -3870,17 +3978,42 @@ async function renderVoice(){
           <option value="queue" ${settings.mode === "queue" ? "selected" : ""}>队列（排队）</option>
           <option value="steer" ${settings.mode === "steer" ? "selected" : ""}>插话（steer）</option></select></div>
         <div class="field"><label>识别语言</label><select id="vLanguage">${langOptions}</select></div>
-        <div class="field"><label>小模型纠错（Ollama）</label><label><input type="checkbox" id="vLlmEnabled" ${llm.enabled !== false ? "checked" : ""}> 启用小模型纠错</label><span class="hint">仅纠错顺句；输出不保留原意时自动回退规则版</span></div>
-        <div class="field"><label>小模型名称（留空自动选择）</label><input id="vLlmModel" value="${esc(llm.model || "")}" placeholder="例如 gemma3:latest"></div>
-        <div class="field"><label>首选模型列表（逗号分隔）</label><input id="vLlmPreferred" value="${esc((llm.preferred || []).join(", "))}"></div>
-        <div class="field"><label>Ollama 地址</label><input id="vLlmBase" value="${esc(llm.base_url || "http://127.0.0.1:11434")}"></div>
         <div class="field"><label>窗口透明度（0.45–1.0）</label><input id="vAlpha" type="number" min="0.45" max="1" step="0.01" value="${esc(win.alpha ?? 0.94)}"></div>
-        <div class="field"><label>语音窗口置顶</label><label><input type="checkbox" id="vTopmost" ${win.topmost !== false ? "checked" : ""}> 窗口始终置顶</label></div>
+        <div class="field"><label>语音窗口置顶</label><label><input type="checkbox" class="sel" id="vTopmost" ${win.topmost !== false ? "checked" : ""}> 窗口始终置顶</label></div>
       </div>
-      <div class="row"><button class="primary" id="vSaveVoice">保存语音设置</button><button id="vRefreshVoice">刷新</button><span class="muted small" id="vVoiceStatus"></span></div>
-      <p class="muted small">macOS/Windows 麦克风设备与按会话记忆的提示词在语音窗口内选择、保存；这里保存全局默认与模型配置。</p>
+      <p class="muted small">窗口尺寸可直接拖动右下角手柄调整，结果框会随窗口一起变大；麦克风设备与按会话记忆的提示词在语音窗口内选择、保存。</p>
     </div></div>
+
+    <div class="panel"><h2>小模型纠错（Ollama） <span class="muted small">仅纠错顺句；输出不保留原意时自动回退规则版</span></h2><div class="body">
+      <label><input type="checkbox" class="sel" id="vLlmEnabled" ${llm.enabled !== false ? "checked" : ""}> 启用小模型纠错</label>
+      <div class="grid2" style="margin-top:12px">
+        <div class="field"><label>纠错模型</label><select id="vLlmModel">${modelOptions}</select><span class="hint">${modelHint}</span></div>
+        <div class="field"><label>首选模型列表（自动选择时按顺序匹配，逗号分隔）</label><input id="vLlmPreferred" value="${esc((llm.preferred || []).join(", "))}"></div>
+        <div class="field"><label>Ollama 地址</label><input id="vLlmBase" value="${esc(llm.base_url || "http://127.0.0.1:11434")}"></div>
+        <div class="field"><label>模型刷新</label><div><button id="vRefreshModels" type="button">重新读取本地模型</button></div></div>
+      </div>
+      <div class="field"><label>小模型整理提示词（system，可修改）</label><textarea id="vLlmSystemPrompt" style="min-height:120px">${esc(llm.system_prompt || "")}</textarea></div>
+      <div class="field"><label>示例（few-shot，原文→整理，可修改）</label><textarea id="vLlmExamples" style="min-height:150px">${esc(llm.examples || "")}</textarea></div>
+      <div class="field"><label>测试文本（模拟口语/口头禅/停顿，可修改）</label><textarea id="vLlmTestText" style="min-height:70px">${esc("嗯那个就是我今天下午呢，可能要晚一点到公司，然后你你跟小王说一声，对吧，让他先等一下。")}</textarea></div>
+      <div class="row">
+        <button class="primary" id="vTestLlm" type="button">测试选中模型效果</button>
+        <button id="vSaveVoice" type="button">保存语音设置</button>
+        <button id="vRefreshVoice" type="button">刷新页面</button>
+        <span class="muted small" id="vVoiceStatus"></span>
+      </div>
+      <pre class="code" id="vLlmTestResult" style="white-space:pre-wrap;min-height:64px;margin-top:10px">点“测试选中模型效果”可查看是否采用、tokens/s、耗时与整理结果。</pre>
+    </div></div>
+
+    <div class="panel"><h2>语音输入记录 <span class="muted small">${esc(history.path || "")} · 最新在上</span></h2><div class="body flush">
+      <table><thead><tr><th>时间</th><th>工作区</th><th>会话</th><th>模式</th><th class="c">发送</th><th>内容</th></tr></thead>
+      <tbody>${histRows || '<tr><td colspan="6" class="empty">暂无语音发送记录；在语音窗口点“发送”后会记录时间、工作区、会话、结果与内容。</td></tr>'}</tbody></table>
+    </div></div>
+
     <div class="panel log-panel"><h2>语音日志 <span class="muted small">${esc(log.path || "")}</span></h2><div class="body"><div class="log">${esc(logText)}</div></div></div>`;
+  $("vRefreshModels").onclick = () => {
+    if(confirm("重新读取本地模型并刷新页面？未保存的修改会丢失。")) renderVoice();
+  };
+  $("vRefreshVoice").onclick = () => renderVoice();
   $("vSaveVoice").onclick = async () => {
     const alpha = Math.min(1, Math.max(0.45, Number($("vAlpha").value) || 0.94));
     const preferred = $("vLlmPreferred").value.split(",").map(s => s.trim()).filter(Boolean);
@@ -3890,17 +4023,31 @@ async function renderVoice(){
       mode: $("vMode").value,
       language: $("vLanguage").value,
       llm: {...llm, enabled: $("vLlmEnabled").checked, model: $("vLlmModel").value.trim(),
-            preferred, base_url: $("vLlmBase").value.trim() || "http://127.0.0.1:11434"},
+            preferred, base_url: $("vLlmBase").value.trim() || "http://127.0.0.1:11434",
+            system_prompt: $("vLlmSystemPrompt").value.trim(), examples: $("vLlmExamples").value.trim()},
       window: {...win, topmost: $("vTopmost").checked, alpha},
     };
     try {
       await api("/api/voice/settings", {method: "PUT", body: JSON.stringify(next)});
       toast("语音设置已保存");
-      await renderVoice();
-      if($("vVoiceStatus")) $("vVoiceStatus").textContent = "已保存";
+      $("vVoiceStatus").textContent = "已保存（语音窗口重新打开后应用提示词/模型；置顶/透明度实时同步）";
     } catch(error) { if(error.name === "StaleView") return; toast("保存失败：" + error.message, true); }
   };
-  $("vRefreshVoice").onclick = () => renderVoice();
+  $("vTestLlm").onclick = async () => {
+    const button = $("vTestLlm"); button.disabled = true;
+    $("vLlmTestResult").textContent = "测试中…（首次加载模型可能需要几秒）";
+    try {
+      const result = await api("/api/voice/llm/test", {method: "POST", body: JSON.stringify({
+        model: $("vLlmModel").value.trim(), text: $("vLlmTestText").value.trim(),
+      })});
+      $("vLlmTestResult").textContent =
+        (result.llm_used ? "✅ 通过（采用小模型结果）" : "⚠️ 未采用（回退规则版）") +
+        `\n模型：${result.model || "-"} · 耗时：${result.seconds}s · 生成速度：${result.tokens_per_second || 0} tok/s · eval_count：${result.eval_count || 0}` +
+        (result.llm_error ? `\n原因：${result.llm_error}` : "") +
+        `\n\n原文：${result.original || ""}\n整理：${result.optimized || ""}`;
+    } catch(error) { if(error.name === "StaleView") return; $("vLlmTestResult").textContent = "测试失败：" + error.message; }
+    finally { button.disabled = false; }
+  };
 }
 
 async function renderHealth(){

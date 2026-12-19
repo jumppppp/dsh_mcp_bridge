@@ -127,3 +127,14 @@ python -B tests/live_v2_acceptance.py --transport http
 - 面板启动写 `state/panel.pid`，退出时只在内容等于自身 pid 时删除；供托盘“退出全部程序”关闭面板。
 - 回归：`tests/test_voice_core.py`（8）；面板 `panel_test.py`/`app_test.py`（含 JS 审计）；真实窗口/托盘/麦克风需人工验收。
 - 已知坑：PySide6 `paintEvent` 里复杂自定义绘制曾崩溃，现麦克风/悬浮球改用 SVG+QSS、波形用 `fillRect`；QGraphicsDropShadowEffect 目前禁用（避免半透明窗口问题）。
+
+### 语音窗口 2.0.5 追加（维护要点）
+
+- `libs/ui/voice_client.py`：`ResizableTextEdit`（sizeHint 260x66，随窗口缩放）；`QSizeGrip` 手柄；`_user_sized` + `_last_auto_size` 防止自动排版覆盖用户手调尺寸；`window.size` 保存 `WxH`；`build_diff_html` + `_update_diff` 连接两个编辑框 `textChanged`，生成红删除线/绿新增 HTML 到只读 `QTextBrowser`（高 50）。`QTextBrowser` 内联 `line-through` 实测生效。
+- `WorkspaceItemDelegate(QStyledItemDelegate)` 用 item 的 `ForegroundRole` 覆盖 QSS 级联颜色；仍需给当前项设置 `session_box.setStyleSheet("QComboBox { color: ... }")`（QComboBox 当前文本不读 item foreground）。
+- 发送 payload 增加 `title`、`workspace`、`recorded_at`；`/api/voice/send` 失败时记录 `send` 日志与 `voice-history.jsonl`（字段：ts/recorded_at/workspace/session_id/session_title/mode/prompt/original/optimized/message/success/error），成功同样记录。
+- `libs/core/voice.py`：`DEFAULT_SYSTEM_PROMPT`、`DEFAULT_EXAMPLES`（3 个口语示例）可在 `llm.system_prompt`/`llm.examples` 覆盖；`ollama_correct` 读取 Ollama 响应的 `eval_count`/`eval_duration` 计算 tok/s，并写入 `llm_attempt` 日志；`_FILLER_WORDS` 扩充“的话/吧/呢/吗/嘛/呀/啦/哈/你知道吧/你知道/就是说/对不对/好吧/行吧”等，避免把合法语气词删除误判为丢失内容；仍有缺失实义字符 -> 带 `missing` 重试一次；失败回退规则版。新增 `ollama_catalog()`、`append_history()/read_history()/history_path()`。
+- `libs/core/policy.py`：`workspace_path(value, allow_protected=False)`；`external.send()` 对已存在 external 会话传 `allow_protected=True` —— 修复 cwd=`D:\PROJ1234`（包含桥接 state 目录）的会话发送被 502 拒绝；创建/启动/偏好设置仍走严格检查。允许根目录环境变量 `DSH_MCP_ALLOWED_WORKSPACES` 仍生效。
+- `libs/ui/panel_app.py`：新增 `/api/voice/history`、`/api/voice/llm/models`、`/api/voice/llm/test`；`renderVoice()` 重写（`.field/.grid2/.row/button.primary` 与全站一致；checkbox 加 `class="sel"` 与其它页一致；模型下拉/刷新/测试/提示词/示例/历史表/日志）。
+- 实测候选模型（2026-12-19）：gemma3:latest 最佳（0.4–11s，70–78 tok/s，示例通过）；`openbmb-minicpm-llama3-v-2_5` 输出“那”不可用；`gemma-4-abliterated`/`deepseek-r1-abliterated:8b` 返回空内容；`qwen3-vl:4b` 思考型 content 空。默认仍用 gemma3:latest。
+- 发送 502 根因：`workspace_path` 判定 `D:\PROJ1234` 覆盖桥接 data/state；已按现有 external 会话放行 protected-overlap（保留根目录/允许列表检查）。客户端 `api()` 现区分 `HTTPError` 并读取 JSON `error` 正文，不再误报“面板未运行”。

@@ -9,7 +9,7 @@ from pathlib import Path
 KNOWN_PERMISSION_PRESETS = ("read-only", "workspace-write", "danger-full-access", "auto")
 
 
-def workspace_path(value: str) -> Path:
+def workspace_path(value: str, allow_protected: bool = False) -> Path:
     from .platform import dsh_web_home, locations
     path = Path(value)
     if not path.is_absolute() or not path.is_dir():
@@ -18,15 +18,18 @@ def workspace_path(value: str) -> Path:
     home = Path.home().resolve()
     if path == Path(path.anchor) or path == home:
         raise ValueError("Filesystem and personal-home roots cannot be execution workspaces")
-    from .runtime021 import dsh_root
-    protected = [dsh_web_home(), locations().state, locations().config, locations().codex, dsh_root()]
-    for key in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)"):
-        if os.environ.get(key):
-            protected.append(Path(os.environ[key]))
-    for item in protected:
-        boundary = item.resolve()
-        if path.is_relative_to(boundary) or boundary.is_relative_to(path):
-            raise ValueError("Workspace overlaps protected runtime/configuration data")
+    if not allow_protected:
+        # Existing external Web sessions may keep a broad cwd that merely contains
+        # bridge state; creating/starting in such a workspace stays refused.
+        from .runtime021 import dsh_root
+        protected = [dsh_web_home(), locations().state, locations().config, locations().codex, dsh_root()]
+        for key in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)"):
+            if os.environ.get(key):
+                protected.append(Path(os.environ[key]))
+        for item in protected:
+            boundary = item.resolve()
+            if path.is_relative_to(boundary) or boundary.is_relative_to(path):
+                raise ValueError("Workspace overlaps protected runtime/configuration data")
     configured = os.environ.get("DSH_MCP_ALLOWED_WORKSPACES", "").strip()
     if configured:
         roots = json.loads(configured)

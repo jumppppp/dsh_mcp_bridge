@@ -11,6 +11,8 @@ import audioop
 import base64
 import collections
 import datetime
+import difflib
+import html
 import io
 import json
 import math
@@ -22,14 +24,15 @@ import time
 import urllib.request
 import wave
 import zlib
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal, QObject
-from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPen, QBrush, QPixmap
+from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPen, QBrush, QPixmap, QPalette
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFrame,
                                QGraphicsDropShadowEffect, QHBoxLayout, QLabel,
                                QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-                               QSlider, QSizePolicy, QVBoxLayout, QWidget)
+                               QSizeGrip, QSlider, QSizePolicy, QStyledItemDelegate, QStyle, QStyleOptionViewItem,
+                               QTextBrowser, QVBoxLayout, QWidget)
 
 BASE = "http://127.0.0.1:" + os.environ.get("DSH_PANEL_PORT", "8765")
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -76,6 +79,15 @@ def api(path: str, method: str = "GET", body: dict | None = None, timeout: float
         with _OPENER.open(request, timeout=timeout) as response:
             raw = response.read()
         return json.loads(raw.decode("utf-8") or "{}")
+    except HTTPError as error:
+        detail = ""
+        try:
+            raw = error.read()
+            parsed = json.loads(raw.decode("utf-8", "replace") or "{}")
+            detail = str(parsed.get("error") or parsed.get("message") or raw.decode("utf-8", "replace"))
+        except Exception:  # noqa: BLE001
+            detail = str(getattr(error, "reason", error))
+        raise RuntimeError("面板返回 HTTP {}：{}".format(error.code, detail[:300])) from None
     except URLError as error:
         reason = getattr(error, "reason", error)
         raise RuntimeError("面板未运行或不可达（{}）：{}".format(BASE, reason)) from None
@@ -162,6 +174,61 @@ class Recorder:
             pass
         self.stream = None
         self._flush()
+
+
+class WorkspaceItemDelegate(QStyledItemDelegate):
+    """Paint combo popup items with their own workspace color, ignoring cascaded combo QSS."""
+
+    def paint(self, painter, option, index) -> None:
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        color = index.data(Qt.ItemDataRole.ForegroundRole)
+        if isinstance(color, QColor) and color.isValid():
+            if opt.state & QStyle.StateFlag.State_Selected:
+                opt.palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#FFFFFF"))
+            else:
+                opt.palette.setColor(QPalette.ColorRole.Text, color)
+                opt.palette.setColor(QPalette.ColorRole.WindowText, color)
+        super().paint(painter, opt, index)
+
+
+class ResizableTextEdit(QPlainTextEdit):
+    """Plain-text editor whose hint stays compact but grows when the window is enlarged."""
+
+    def sizeHint(self) -> QSize:
+        return QSize(260, 66)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(140, 48)
+
+
+def build_diff_html(original: str, optimized: str) -> str:
+    """Inline diff of optimized vs original: deletions red strikethrough, insertions green."""
+    original = str(original or "")
+    optimized = str(optimized or "")
+    if not optimized:
+        return ""
+    if original == optimized:
+        return "（无改动）"
+    matcher = difflib.SequenceMatcher(None, original, optimized, autojunk=False)
+    parts = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            parts.append(html.escape(original[i1:i2]))
+        elif tag == "delete":
+            parts.append('<span style="color:#F87171; text-decoration:line-through;">'
+                         + html.escape(original[i1:i2]) + "</span>")
+        elif tag == "insert":
+            parts.append('<span style="color:#4ADE80;">' + html.escape(optimized[j1:j2]) + "</span>")
+        else:  # replace
+            if original[i1:i2]:
+                parts.append('<span style="color:#F87171; text-decoration:line-through;">'
+                             + html.escape(original[i1:i2]) + "</span>")
+            if optimized[j1:j2]:
+                parts.append('<span style="color:#4ADE80;">' + html.escape(optimized[j1:j2]) + "</span>")
+    body = "".join(parts).replace("\n", "<br>")
+    return ('<span style="color:#CBD5E1; font-size:12px; font-family:Microsoft YaHei UI,Segoe UI;'
+            ' font-weight:400;">' + body + "</span>")
 
 
 class MicButton(QPushButton):
@@ -420,10 +487,19 @@ class VoiceWindow(QWidget):
                 self.move(140, 140)
         else:
             self.move(140, 140)
+        saved_size = str(win.get("size") or "")
+        if saved_size:
+            try:
+                sw, sh = saved_size.lower().split("x")
+                self.resize(max(400, int(sw)), max(320, int(sh)))
+                self._user_sized = True
+                self._last_auto_size = QSize(self.width(), self.height())
+            except Exception:  # noqa: BLE001
+                pass
         self._relayout()
 
     def _relayout(self) -> None:
-        """Shrink/grow the window to the current content (collapsing options must not leave a blank card)."""
+        """Auto-fit to content until the user resizes the window; collapsing options must not leave blank space."""
         layout = self.layout()
         if layout is not None:
             layout.activate()
@@ -432,8 +508,35 @@ class VoiceWindow(QWidget):
         except Exception:  # noqa: BLE001
             pass
         self.updateGeometry()
-        height = max(120, int(self.sizeHint().height()))
-        self.setFixedHeight(height)
+        if getattr(self, "_user_sized", False):
+            return
+        hint = self.sizeHint()
+        width = max(452, self.width() if self.isVisible() else 452)
+        height = max(220, int(hint.height()))
+        self._auto_resize = True
+        self.resize(width, height)
+        self._last_auto_size = QSize(width, height)
+        self._auto_resize = False
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self.isVisible() and not getattr(self, "_auto_resize", False):
+            last = getattr(self, "_last_auto_size", None)
+            if last is None or event.size() != last:
+                self._user_sized = True
+
+    def _update_diff(self) -> None:
+        try:
+            original = self.original_edit.toPlainText()
+            optimized = self.optimized_edit.toPlainText()
+            if not original.strip() and not optimized.strip():
+                self.diff_view.setHtml("")
+            elif not optimized.strip():
+                self.diff_view.setHtml('<span style="color:#94A3B8; font-size:12px;">（等待整理）</span>')
+            else:
+                self.diff_view.setHtml(build_diff_html(original, optimized))
+        except Exception:  # noqa: BLE001
+            pass
 
     def _toggle_pin(self, checked: bool) -> None:
         self.top_var = bool(checked)
@@ -515,6 +618,9 @@ class VoiceWindow(QWidget):
         self.session_box = QComboBox()
         self.session_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.session_box.currentIndexChanged.connect(self._on_session_change)
+        self._color_delegate = WorkspaceItemDelegate(self)
+        self.session_box.view().setItemDelegate(self._color_delegate)
+        self.ws_box.view().setItemDelegate(self._color_delegate)
         refresh = QPushButton("↻")
         refresh.setFixedSize(30, 30)
         refresh.setToolTip("刷新会话")
@@ -635,19 +741,36 @@ class VoiceWindow(QWidget):
         res.setContentsMargins(10, 8, 10, 8)
         res.setSpacing(4)
         res.addWidget(_label("原话（保留，可编辑）", MUTED, 11))
-        self.original_edit = QPlainTextEdit()
-        self.original_edit.setFixedHeight(58)
+        self.original_edit = ResizableTextEdit()
         self.original_edit.setPlaceholderText("识别到的原始文字")
-        res.addWidget(self.original_edit)
-        res.addWidget(_label("整理（去口水词 / 纠错，可编辑）", MUTED, 11))
-        self.optimized_edit = QPlainTextEdit()
-        self.optimized_edit.setFixedHeight(58)
+        self.original_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        res.addWidget(self.original_edit, 1)
+        opt_head = QHBoxLayout()
+        opt_head.addWidget(_label("整理（去口水词 / 纠错，可编辑）", MUTED, 11))
+        opt_head.addStretch(1)
+        opt_head.addWidget(_label("删除=红删除线 · 新增=绿", "#64748B", 10))
+        res.addLayout(opt_head)
+        self.optimized_edit = ResizableTextEdit()
         self.optimized_edit.setPlaceholderText("整理后的文字（与原话一起发送）")
-        res.addWidget(self.optimized_edit)
+        self.optimized_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        res.addWidget(self.optimized_edit, 1)
+        self.original_edit.textChanged.connect(self._update_diff)
+        self.optimized_edit.textChanged.connect(self._update_diff)
+        res.addWidget(_label("差异预览", MUTED, 10))
+        self.diff_view = QTextBrowser()
+        self.diff_view.setOpenExternalLinks(False)
+        self.diff_view.setFixedHeight(50)
+        self.diff_view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.diff_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.diff_view.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.diff_view.setStyleSheet(
+            "QTextBrowser { background:#0A0F16; border:1px solid #1F2A3A; border-radius:8px;"
+            " padding:3px 7px; color:#CBD5E1; }")
+        res.addWidget(self.diff_view)
         self.meta_label = _label("", "#7DD3FC", 10)
         res.addWidget(self.meta_label)
         self.result_card.setVisible(False)
-        layout.addWidget(self.result_card)
+        layout.addWidget(self.result_card, 1)
 
         # footer
         foot = QHBoxLayout()
@@ -681,10 +804,15 @@ class VoiceWindow(QWidget):
             "QPushButton:disabled { background:#1F2937; color:#64748B; }")
         self.send_btn.clicked.connect(self.send)
         foot.addWidget(self.send_btn)
+        self.size_grip = QSizeGrip(self)
+        self.size_grip.setFixedSize(16, 16)
+        self.size_grip.setToolTip("拖动调整窗口大小；窗口及结果框均可拉伸")
+        foot.addWidget(self.size_grip, 0, Qt.AlignmentFlag.AlignBottom)
         layout.addLayout(foot)
 
         self.setStyleSheet(self._global_css())
-        self.setFixedWidth(452)
+        self.setMinimumSize(400, 300)
+        self.resize(452, 500)
         self.send_btn.setEnabled(False)
 
     def _global_css(self) -> str:
@@ -765,6 +893,8 @@ class VoiceWindow(QWidget):
         win["alpha"] = round(self.alpha_slider.value() / 100.0, 2)
         win["options_open"] = bool(self.more_btn.isChecked())
         win["geometry"] = "+{}+{}".format(self.x(), self.y())
+        if getattr(self, "_user_sized", False):
+            win["size"] = "{}x{}".format(self.width(), self.height())
         if hasattr(self, "ball"):
             win["ball_pos"] = "+{}+{}".format(self.ball.x(), self.ball.y())
         self._save_settings()
@@ -1140,6 +1270,7 @@ class VoiceWindow(QWidget):
         self._save_session_texts()
         self._orig_base = self.original_edit.toPlainText().strip()
         self._opt_base = self.optimized_edit.toPlainText().strip()
+        self._recorded_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.transcript_parts = []
         self._auto_note = False
         self._elapsed = 0
@@ -1325,6 +1456,7 @@ class VoiceWindow(QWidget):
         self.original_edit.setPlainText(original)
         self.optimized_edit.setPlainText(optimized)
         self.meta_label.setText("")
+        self._update_diff()
         self.send_btn.setEnabled(bool(original.strip() or optimized.strip()))
 
     # -- send ------------------------------------------------------------
@@ -1341,6 +1473,9 @@ class VoiceWindow(QWidget):
         self._save_session_texts()
         payload = {
             "session_id": str(session.get("session_id") or ""),
+            "title": str(session.get("title") or session.get("name") or ""),
+            "workspace": str(session.get("cwd") or ""),
+            "recorded_at": str(getattr(self, "_recorded_at", "") or ""),
             "mode": "steer" if self.steer_btn.isChecked() else "queue",
             "prompt": self.prompt_edit.toPlainText().strip(),
             "original": original,

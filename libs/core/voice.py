@@ -30,6 +30,27 @@ _ASCII_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_\-]{2,}")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
+DEFAULT_SYSTEM_PROMPT = (
+    "你是中文语音转写整理器。只做以下四件事："
+    "1) 删除无意义口头禅、语气词、重复词与自我更正（如：嗯、啊、呃、额、那个、这个、就是、然后、是吧、对吧、呢、的话、你知道吧、怎么说呢、我我、就是就是 等）；"
+    "2) 按词表修正专有名词与同音错字；"
+    "3) 补全合理标点；"
+    "4) 保留全部实义信息、数字、人名、命令与原始表达顺序：不改写、不概括、不续写、不回答、不新增内容。"
+    "只删除明确无意义的填充词；不确定是否承载指代/语义时保留。只输出整理后的文本，不要解释。"
+)
+
+DEFAULT_EXAMPLES = (
+    "示例 1：\n"
+    "原文：嗯那个我我想让这个 ke up 项目的 time 目录啊，就是那个呃，帮我看看有没有什么问题是吧。\n"
+    "整理：我想让这个 KeepUp 项目的 time 目录，帮我看看有没有什么问题。\n\n"
+    "示例 2：\n"
+    "原文：呃就是那个我今天下午呢，可能要晚一点到公司，然后你你跟小王说一声，对吧，让他先等一下。\n"
+    "整理：我今天下午可能要晚一点到公司，你跟小王说一声，让他先等一下。\n\n"
+    "示例 3：\n"
+    "原文：那个这个方案的话呢，我觉得吧，嗯，还是再想一想比较好，就是那个预算方面啊，可能还得再算一下。\n"
+    "整理：这个方案我觉得还是再想一想比较好，预算方面可能还得再算一下。"
+)
+
 DEFAULT_SETTINGS = {
     "global_prompt": "切记不要影响其他业务，不要进行高危命令操作，不要修改无关文件。",
     "session_prompts": {},
@@ -47,6 +68,8 @@ DEFAULT_SETTINGS = {
         "base_url": "http://127.0.0.1:11434",
         "model": "",
         "preferred": ["gemma3:latest", "gemma3", "qwen3-vl:4b"],
+        "system_prompt": DEFAULT_SYSTEM_PROMPT,
+        "examples": DEFAULT_EXAMPLES,
     },
 }
 
@@ -91,6 +114,58 @@ def read_log_lines(limit: int = 120) -> list[str]:
         return lines[-max(1, min(2000, int(limit))):]
     except OSError:
         return []
+
+
+def history_path() -> Path:
+    return _state_dir() / "voice-history.jsonl"
+
+
+def append_history(record: dict) -> None:
+    """Append one voice-input/send record to state/voice-history.jsonl."""
+    try:
+        path = history_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if path.stat().st_size > 5_000_000:
+                path.replace(path.with_suffix(".jsonl.1"))
+        except OSError:
+            pass
+        item = {"ts": time.strftime("%Y-%m-%d %H:%M:%S")}
+        item.update(record or {})
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(item, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def read_history(limit: int = 100) -> list[dict]:
+    try:
+        lines = history_path().read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    items = []
+    for line in lines[-max(1, min(1000, int(limit))):]:
+        try:
+            value = json.loads(line)
+            if isinstance(value, dict):
+                items.append(value)
+        except ValueError:
+            continue
+    items.reverse()
+    return items
+
+
+def ollama_catalog(base_url: str = "http://127.0.0.1:11434", timeout: float = 3.0) -> dict:
+    """List local Ollama models with sizes; never raises."""
+    try:
+        with httpx.Client(timeout=timeout, trust_env=False) as client:
+            data = client.get(str(base_url or "http://127.0.0.1:11434").rstrip("/") + "/api/tags").json()
+        models = [{"name": str(item.get("name") or ""), "size": int(item.get("size") or 0)}
+                  for item in (data.get("models") or []) if item.get("name")]
+        models.sort(key=lambda item: item["name"])
+        return {"ok": True, "error": "", "models": models}
+    except Exception as error:  # noqa: BLE001
+        return {"ok": False, "error": "{}: {}".format(type(error).__name__, str(error)[:120]), "models": []}
 
 
 def _merge(defaults, value):
@@ -258,7 +333,9 @@ def pick_model(cfg: dict) -> tuple[str, list[str], str]:
 
 
 _FILLER_WORDS = ("那个", "这个", "就是", "然后", "所以说", "反正", "其实吧", "怎么说呢",
-                 "是吧", "对吧", "然后呢", "嗯", "啊", "呃", "额", "唔", "哦", "噢", "哎", "诶", "唉")
+                 "是吧", "对吧", "然后呢", "的话", "吧", "呢", "吗", "嘛", "呀", "啦", "哈",
+                 "你知道吧", "你知道", "就是说", "对不对", "好吧", "行吧", "嗯", "啊", "呃",
+                 "额", "唔", "哦", "噢", "哎", "诶", "唉")
 
 
 def _meaningful_counter(value: str) -> Counter:
@@ -299,14 +376,10 @@ def ollama_correct(text: str, terms: list[str], cfg: dict, timeout: float = 90.0
         voice_log("llm_skip", reason=err or "no ollama model available", models=models[:10])
         return {"text": "", "model": "", "error": err or "no ollama model available"}
     glossary = "、".join(terms[:80]) if terms else "（无）"
-    system = (
-        "你是语音转写整理器。只做三件事：1) 删除无意义口头禅和重复词（嗯、啊、呃、额、那个、这个、就是、然后、是吧、对吧 等）；"
-        "2) 按词表修正专有名词和同音错字；3) 补合理标点。必须保留原意、全部事实和原始表达，"
-        "不要改写句子、不概括、不续写、不删有效信息（如‘帮我看看’这类有意义的短语必须保留）；只删除明确的口头禅。只输出整理后的文本，不要解释。"
-    )
-    base_user = ("示例：\n原文：嗯那个我我想让这个 ke up 项目的 time 目录啊，就是那个呃，帮我看看有没有什么问题是吧。\n"
-                 "整理：我想让这个 KeepUp 项目的 time 目录，帮我看看有没有什么问题。\n\n"
-                 "【词表】" + glossary + "\n【转写原文】\n" + text + "\n【只输出纠正后的文本】")
+    system = str(cfg.get("system_prompt") or "").strip() or DEFAULT_SYSTEM_PROMPT
+    examples = str(cfg.get("examples") or "").strip() or DEFAULT_EXAMPLES
+    base_user = (examples + "\n\n【词表】" + glossary + "\n【转写原文】\n" + text
+                 + "\n【只输出整理后的文本】")
     started = time.time()
     last_error = ""
     for attempt in (1, 2):
@@ -329,10 +402,13 @@ def ollama_correct(text: str, terms: list[str], cfg: dict, timeout: float = 90.0
             output = str(((data.get("message") or {}).get("content")) or "").strip()
             output = re.sub(r"^[\s\"'“”‘’]+|[\s\"'“”‘’]+$", "", output)
             seconds = round(time.time() - attempt_started, 1)
+            eval_count = int(data.get("eval_count") or 0)
+            eval_duration = float(data.get("eval_duration") or 0.0)
+            tps = round(eval_count / (eval_duration / 1e9), 1) if eval_count and eval_duration > 0 else 0.0
             if not output:
                 last_error = "model returned empty output"
                 voice_log("llm_attempt", model=model, attempt=attempt, seconds=seconds,
-                          error=last_error, input_chars=len(text))
+                          error=last_error, input_chars=len(text), tokens_per_second=tps)
                 break
             ratio = len(output) / max(1, len(text))
             coverage = _content_coverage(text, output)
@@ -342,9 +418,11 @@ def ollama_correct(text: str, terms: list[str], cfg: dict, timeout: float = 90.0
             voice_log("llm_attempt", model=model, attempt=attempt, seconds=seconds, ok=ok,
                       coverage=round(coverage, 2), ratio=round(ratio, 2), missing=missing[:40],
                       input_chars=len(text), output_preview=output[:180],
+                      eval_count=eval_count, tokens_per_second=tps,
                       error="" if ok else "model output rejected (coverage {:.2f})".format(coverage))
             if ok:
-                return {"text": output, "model": model, "error": "", "seconds": round(time.time() - started, 1)}
+                return {"text": output, "model": model, "error": "", "seconds": round(time.time() - started, 1),
+                        "tokens_per_second": tps, "eval_count": eval_count}
             rejected_output = output
             last_error = "model output rejected (coverage {:.2f})".format(coverage)
         except Exception as error:  # noqa: BLE001
@@ -381,6 +459,9 @@ def optimize(text: str, cwd: str = "", use_llm: bool = True, settings: dict | No
         result["corrections"] = corrections + extra
         result["llm_used"] = True
         result["llm_model"] = llm.get("model", "")
+        result["llm_tokens_per_second"] = llm.get("tokens_per_second", 0.0)
+        result["llm_eval_count"] = llm.get("eval_count", 0)
+        result["llm_seconds"] = llm.get("seconds", 0)
     else:
         result["llm_error"] = llm.get("error", "")
     voice_log("optimize", llm=True, llm_used=result["llm_used"], llm_model=result.get("llm_model", ""),

@@ -748,7 +748,7 @@ class ExternalSessions:
         if agent.get("status") == "closed":
             raise ValueError("Agent is closed")
         from ..core.policy import workspace_path
-        workspace_path(str(agent.get("cwd") or ""))
+        workspace_path(str(agent.get("cwd") or ""), allow_protected=bool(agent.get("external")))
         if idle_only and agent.get("status") in ("starting", "running", "waiting_approval", "waiting_input", "interrupting"):
             raise ValueError("Agent is busy; use dsh_send to queue a message, or wait until idle")
         state = await self._ensure(session_id)
