@@ -61,6 +61,7 @@ DEFAULT_TASK_OPTIMIZER_PROMPT = (
     "4. 输出具体可执行：背景/现状、目标、范围与非目标、技术要求、约束与风险、验收标准、执行步骤、验证方式。\n"
     "5. 信息不足时最多提出 3 个关键澄清问题，但仍给出可执行的最佳初稿。\n"
     "6. 这是纯文本生成任务：禁止调用任何工具、禁止执行任何代码或命令、禁止读取/写入任何文件、禁止输出思考过程；只输出 JSON。\n"
+    "7. final_prompt 必须包含目标会话的 session 信息，并写明：执行 AI 如果觉得上下文不够全面，可以调用 dsh_mcp_bridge 工具按需获取更多上下文；获取后只读，不要执行其他操作。\n"
     "JSON 结构：{\"title\":\"任务标题\",\"goal\":\"一句话目标\",\"context_summary\":\"基于上下文的现状摘要\","
     "\"requirements\":[\"明确需求\"],\"constraints\":[\"约束\"],\"non_goals\":[\"非目标\"],"
     "\"assumptions\":[\"标注为推断的假设\"],\"acceptance_criteria\":[\"可验证验收标准\"],"
@@ -260,6 +261,16 @@ def collect_workspace_context(cwd: str, settings: dict | None = None) -> dict:
     return {"cwd": str(cwd or ""), "snippets": kept, "chars": total, "redacted": True}
 
 
+def task_context_hint(session_id: str) -> str:
+    """Fixed capability note appended to generated task prompts."""
+    sid = str(session_id or "").strip()
+    target = "（目标会话：{}）".format(sid) if sid else ""
+    return (
+        "{}（执行 AI 如果觉得上下文不够全面，可以调用 dsh_mcp_bridge 工具按需获取更多上下文；"
+        "获取后只读，不要执行其他操作。）".format(target)
+    )
+
+
 def build_task_optimizer_messages(original: str, cleaned: str, extra_prompt: str,
                                   session: dict, history: list, workspace: dict,
                                   settings: dict | None = None) -> tuple[str, str]:
@@ -289,6 +300,7 @@ def build_task_optimizer_messages(original: str, cleaned: str, extra_prompt: str
         "【用户原话】\n" + _safe_context_text(original, 8000),
         "【规则整理】\n" + _safe_context_text(cleaned, 8000),
         "【用户附加要求】\n" + _safe_context_text(extra_prompt, 4000),
+        "【输出要求】final_prompt 里必须包含目标会话 session 信息，并写明：执行 AI 如果觉得上下文不够全面，可以调用 dsh_mcp_bridge 工具按需获取更多上下文；获取后只读，不要执行其他操作。",
     ])
     return system, user
 
@@ -333,6 +345,7 @@ def build_fork_optimizer_messages(original: str, cleaned: str, extra_prompt: str
         "【用户原话】\n" + _safe_context_text(original, 8000),
         "【规则整理】\n" + _safe_context_text(cleaned or original, 8000),
         "【用户附加要求】\n" + _safe_context_text(extra_prompt, 4000),
+        "【输出要求】final_prompt 里必须包含目标会话 session 信息，并写明：执行 AI 如果觉得上下文不够全面，可以调用 dsh_mcp_bridge 工具按需获取更多上下文；获取后只读，不要执行其他操作。",
     ])
     return system, user
 

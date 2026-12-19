@@ -32,7 +32,8 @@ except Exception:  # noqa: BLE001
     clear_draft = load_draft = save_draft = lambda *a, **k: None
 from urllib.error import HTTPError, URLError
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal, QObject
+from PySide6.QtCore import (QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal, QObject,
+                            QPropertyAnimation, QEasingCurve)
 from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPen, QBrush, QPixmap, QPalette
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFrame,
                                QGraphicsDropShadowEffect, QHBoxLayout, QLabel,
@@ -542,6 +543,185 @@ def _label(text: str, color: str = MUTED, size: int = 11, bold: bool = False) ->
     return widget
 
 
+
+
+class ToastNotification(QWidget):
+    """A transient, closable notification bubble (auto fade-out)."""
+    _active: list["ToastNotification"] = []
+
+    def __init__(self, kind: str, title: str, body: str, seconds: int):
+        super().__init__(None)
+        self._kind = kind
+        self._closing = False
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+                            | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.NoDropShadowWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedWidth(340)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 10, 10)
+        root.setSpacing(4)
+        card = QFrame(self)
+        card.setObjectName("toastCard")
+        accent = {"done": "#22C55E", "need": "#F59E0B",
+                  "alert": "#EF4444", "info": "#3B82F6"}.get(kind, "#3B82F6")
+        card.setStyleSheet(
+            "#toastCard { background-color: rgba(17,22,31,244); border:1px solid " + accent + ";"
+            " border-radius:12px; }"
+            " QLabel { color:#E7EDF6; font-family:'Microsoft YaHei UI','Segoe UI',sans-serif; }")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(3)
+        head = QHBoxLayout()
+        t = QLabel("🔔 " + title)
+        t.setStyleSheet("color:" + accent + "; font-size:12px; font-weight:600;")
+        head.addWidget(t, 1)
+        x = QPushButton("✕")
+        x.setFixedSize(18, 18)
+        x.setCursor(Qt.CursorShape.PointingHandCursor)
+        x.setStyleSheet("QPushButton { color:#8794A7; background:transparent; border:none; font-size:11px; }"
+                        "QPushButton:hover { color:#F87171; }")
+        x.clicked.connect(self.close_toast)
+        head.addWidget(x)
+        lay.addLayout(head)
+        b = QLabel(body)
+        b.setWordWrap(True)
+        b.setStyleSheet("color:#CBD5E1; font-size:11px;")
+        lay.addWidget(b)
+        root.addWidget(card)
+        self.setWindowOpacity(0.0)
+        self._fade = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade.setDuration(420)
+        self._fade.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self._fade.setStartValue(0.0)
+        self._fade.setEndValue(0.96)
+        self._fade.start()
+        self._auto = QTimer(self)
+        self._auto.setSingleShot(True)
+        self._auto.setInterval(max(1, int(seconds)) * 1000)
+        self._auto.timeout.connect(self.close_toast)
+        self._auto.start()
+        ToastNotification._active.append(self)
+        self._reposition()
+
+    def _reposition(self) -> None:
+        screen = self.screen() or QApplication.primaryScreen()
+        area = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
+        h = self.sizeHint().height()
+        y = area.bottom() - 18 - h
+        idx = ToastNotification._active.index(self) if self in ToastNotification._active else 0
+        for other in ToastNotification._active[:idx]:
+            if other is not self and other.isVisible():
+                y -= other.height() + 8
+        self.setGeometry(area.right() - self.width() - 18, max(area.top() + 8, y),
+                         self.width(), h)
+
+    def mousePressEvent(self, event) -> None:
+        self.close_toast()
+
+    def close_toast(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        try:
+            self._auto.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self in ToastNotification._active:
+                ToastNotification._active.remove(self)
+        except Exception:  # noqa: BLE001
+            pass
+        self._fade.stop()
+        self._fade.setStartValue(self.windowOpacity())
+        self._fade.setEndValue(0.0)
+        self._fade.setDuration(380)
+        try:
+            self._fade.finished.connect(self.deleteLater)
+        except Exception:  # noqa: BLE001
+            QTimer.singleShot(420, self.deleteLater)
+        self._fade.start()
+
+
+class NotificationMonitor(QObject):
+    """Polls agent states and emits toast signals on meaningful transitions."""
+    sig_notify = Signal(str, str, str, int)  # kind, title, body, seconds
+
+    # DSH 任务状态 -> (kind, 标题, 持续秒数, 颜色说明)
+    # 活跃: queued/starting/running/waiting_approval/waiting_input/interrupting
+    # 结算: completed/interrupted/context_exhausted/error (settled_status)
+    STATE_POLICY = {
+        "completed": ("done", "运行完成", 3, "绿色"),
+        "waiting_approval": ("need", "需要授权", 10, "橙色"),
+        "waiting_input": ("need", "需要你回复", 10, "橙色"),
+        "error": ("alert", "运行出错", 10, "红色"),
+        "interrupted": ("alert", "运行中断", 10, "红色"),
+        "context_exhausted": ("alert", "上下文已满", 10, "红色"),
+    }
+
+    def __init__(self, interval_ms: int = 3000):
+        super().__init__()
+        self._seen: dict[str, tuple] = {}
+        self._primed = False
+        self._busy = False
+        self._timer = QTimer(self)
+        self._timer.setInterval(max(1000, int(interval_ms)))
+        self._timer.timeout.connect(self.poll)
+
+    def start(self) -> None:
+        self.poll()
+        self._timer.start()
+
+    def poll(self) -> None:
+        if getattr(self, "_busy", False):
+            return
+        self._busy = True
+
+        def work():
+            try:
+                rows = (api("/api/agents?limit=200", timeout=4) or {}).get("agents") or []
+            except Exception:  # noqa: BLE001
+                rows = []
+            try:
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    sid = str(row.get("id") or "")
+                    if not sid:
+                        continue
+                    status = str(row.get("status") or "")
+                    pending = row.get("pending_interactions") or []
+                    name = str(row.get("name") or sid[:14])[:28]
+                    needs = status in ("waiting_approval", "waiting_input") or bool(pending)
+                    if needs:
+                        # pending_interactions 非空也按需要处理；授权优先于提问
+                        effective = "waiting_approval" if status == "waiting_approval" or any(
+                            (i or {}).get("kind") == "approval" for i in pending) else "waiting_input"
+                        kind, title, seconds, _color = self.STATE_POLICY.get(
+                            effective, ("need", "需要你处理", 10, "橙色"))
+                        sig = (status, len(pending),
+                               tuple(str((i or {}).get("id") or (i or {}).get("interaction_id") or "") for i in pending))
+                        what = "授权" if effective == "waiting_approval" else "回复"
+                        body = "会话「{}」正在等待{}".format(name, what)
+                    elif status in ("completed", "error", "interrupted", "context_exhausted"):
+                        kind, title, seconds, _color = self.STATE_POLICY.get(
+                            status, ("done", "运行结束", 3, "绿色"))
+                        sig = (status, str(row.get("settled_at") or ""))
+                        body = "会话「{}」{}".format(name, title)
+                    else:
+                        continue
+                    old = self._seen.get(sid)
+                    changed = old is None or old[0] != kind or old[1] != sig
+                    self._seen[sid] = (kind, sig)
+                    # 首次轮询只建立基线，不回放历史状态；之后状态变化才弹
+                    if self._primed and changed:
+                        self.sig_notify.emit(kind, title, body, seconds)
+                self._primed = True
+            finally:
+                self._busy = False
+
+        threading.Thread(target=work, daemon=True).start()
+
 class VoiceWindow(QWidget):
     _events = Signal(str, object)
 
@@ -773,7 +953,7 @@ class VoiceWindow(QWidget):
             self._auto_resize = False
 
     def fit_window(self) -> None:
-        """按当前内容自动调整窗口大小（退出最大化，回到自适应尺寸）。"""
+        """按当前内容自动调整窗口大小（宽度回到默认值，高度按内容）。"""
         was_maximized = bool(getattr(self, "_maximized", False))
         self._maximized = False
         if self.max_btn is not None:
@@ -782,6 +962,15 @@ class VoiceWindow(QWidget):
         self._user_sized = False
         if was_maximized:
             self._restore_pre_max_geometry()
+        # 宽度强制回到默认，避免拉宽后点自适应宽度不变
+        screen = self.screen() or QApplication.primaryScreen()
+        area = screen.availableGeometry() if screen is not None else None
+        default_w = min(452, area.width()) if area is not None else 452
+        self._auto_resize = True
+        try:
+            self.resize(default_w, self.height())
+        finally:
+            self._auto_resize = False
         self._relayout()
 
     def toggle_maximize(self) -> None:
@@ -2433,6 +2622,19 @@ def main(argv: list[str] | None = None) -> int:
     app.setFont(QFont("Microsoft YaHei UI", 10))
     window = VoiceWindow()
     window.show()
+
+    # 运行提醒气泡：常驻监控 DSH 会话状态，缩成悬浮球时依然弹气泡
+    monitor = NotificationMonitor(3000)
+
+    def _show_toast(kind, title, body, seconds):
+        try:
+            _client_log("notify", kind=kind, title=title, seconds=seconds)
+            ToastNotification(kind, title, body, seconds).show()
+        except Exception:  # noqa: BLE001
+            pass
+
+    monitor.sig_notify.connect(_show_toast)
+    monitor.start()
 
     reveal_timer = None
     reveal_event = None

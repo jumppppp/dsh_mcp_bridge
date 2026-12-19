@@ -294,3 +294,15 @@ python -B tests/live_v2_acceptance.py --transport http
 
 - 还原最大化或点击自适应时，先恢复最大化前保存的完整 `_pre_max_geometry`（位置+宽高），再 `_relayout()` 重算高度；不再用全屏宽度作为还原宽度。
 - 实测：最大化 800×800 → 还原 452×350；最大化 → 自适应 452×350；有结果还原 452×698。
+
+
+### 2.0.24 运行提醒气泡 + 优化提示词只读上下文说明 + 自适应宽度
+
+- 运行提醒气泡：语音客户端常驻 `NotificationMonitor`（每 3s 轮询 `/api/agents`），首次轮询仅建立基线不回放历史；之后状态变化弹气泡。状态策略（基于 DSH settled_status 与 ACTIVE）：
+  - completed → 绿色「运行完成」3s 渐隐；
+  - waiting_approval → 橙色「需要授权」10s；
+  - waiting_input / pending_interactions → 橙色「需要你回复」10s；
+  - error / interrupted / context_exhausted → 红色 10s。
+  气泡frameless置顶、可点击或叉关闭、自动渐隐（QPropertyAnimation），缩成悬浮球时仍显示。
+- 优化提示词：DEFAULT_TASK_OPTIMIZER_PROMPT 增加规则 7，两种 builder 的 user 提示词均要求 final_prompt 带目标会话 session 并写明“执行 AI 如上下文不足可调用 dsh_mcp_bridge 工具按需获取更多上下文；获取后只读，不要执行其他操作”；`task_context_hint()` + panel 兜底确保 final_prompt 一定含该说明。
+- 自适应按钮：显式把宽度重置为默认 452（不再沿用被拉宽/全屏的宽度），再按内容重算高度。

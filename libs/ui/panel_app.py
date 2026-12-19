@@ -800,9 +800,7 @@ def create_app(service: BridgeService | None = None) -> Flask:
         try:
             import zstandard as zstd
 
-            from libs.core.dsh_pack import dsh_home
-            roots = [dsh_home() / "sessions",
-                     Path(__file__).resolve().parent.parent.parent / "data" / "dsh-home-bridge" / "sessions"]
+            roots = [Path("R:/dsh-data/sessions"), Path(__file__).resolve().parent.parent.parent / "data" / "dsh-home-bridge" / "sessions"]
             for root in roots:
                 for path in root.glob("**/{}/session.v4.jsonl.zstd".format(agent_id)):
                     raw = path.read_bytes()
@@ -1854,6 +1852,11 @@ def create_app(service: BridgeService | None = None) -> Flask:
                             seconds=round(time.time() - started, 2))
             return _json_error(detail, 502)
         parsed = voice.parse_task_optimizer_output(result.get("answer") or "")
+        hint = voice.task_context_hint(sid)
+        final_prompt = str(parsed.get("final_prompt") or "").strip()
+        if hint and "dsh_mcp_bridge" not in final_prompt:
+            final_prompt = (final_prompt + "\n\n" + hint).strip()
+        parsed["final_prompt"] = final_prompt
         record = {
             "kind": "optimize_task",
             "mode": opt_mode,
@@ -1972,7 +1975,7 @@ def create_app(service: BridgeService | None = None) -> Flask:
                                       payload.get("optimized", ""),
                                       payload.get("optimized_task", ""))
         if not message.strip():
-            return _json_error("no content to send")
+            return _json_error("没有可发送的内容")
         try:
             session = manager().get(sid)
         except Exception:  # noqa: BLE001
@@ -3218,7 +3221,7 @@ async function renderPreamble(){
   const showPreview = (permission) => {
     const body = $("preTemplate").value
       .replaceAll("{permission}", permission)
-      .replaceAll("{cwd}", "<workspace path>")
+      .replaceAll("{cwd}", "R:\AI_Work_Space")
       .replaceAll("{permission_note}", permission === "danger-full-access"
         ? "本会话为高危权限 danger-full-access：任何影响系统安全与稳定性的高危命令……等待人工授权。"
         : permission === "read-only" ? "只读权限：不得修改或删除任何文件。"
