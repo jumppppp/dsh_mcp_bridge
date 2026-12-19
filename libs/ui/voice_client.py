@@ -761,17 +761,31 @@ class VoiceWindow(QWidget):
         self.set_always_on_top(self.top_var)
         self._remember_window()
 
+    def _restore_pre_max_geometry(self) -> None:
+        """Restore the exact geometry saved before entering full-screen maximize."""
+        pre = getattr(self, "_pre_max_geometry", None)
+        if pre is None:
+            return
+        self._auto_resize = True
+        try:
+            self.setGeometry(pre)
+        finally:
+            self._auto_resize = False
+
     def fit_window(self) -> None:
         """按当前内容自动调整窗口大小（退出最大化，回到自适应尺寸）。"""
+        was_maximized = bool(getattr(self, "_maximized", False))
         self._maximized = False
         if self.max_btn is not None:
             self.max_btn.setText("□")
             self.max_btn.setToolTip("最大化（铺满整个屏幕）；再次点击还原")
         self._user_sized = False
+        if was_maximized:
+            self._restore_pre_max_geometry()
         self._relayout()
 
     def toggle_maximize(self) -> None:
-        """铺满整个可用屏幕；再次点击还原到自适应大小。"""
+        """铺满整个可用屏幕；再次点击还原到最大化前的几何。"""
         screen = self.screen() or QApplication.primaryScreen()
         area = screen.availableGeometry() if screen is not None else None
         if getattr(self, "_maximized", False):
@@ -779,6 +793,8 @@ class VoiceWindow(QWidget):
             self.max_btn.setText("□")
             self.max_btn.setToolTip("最大化（铺满整个屏幕）；再次点击还原")
             self._user_sized = False
+            # 先恢复最大化前的完整几何（含宽度），再按内容重算高度
+            self._restore_pre_max_geometry()
             self._relayout()
             return
         self._maximized = True
