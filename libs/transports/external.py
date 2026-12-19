@@ -994,11 +994,13 @@ class ExternalSessions:
         agent = None
         started = _time.time()
         try:
+            # minimal preset has no heavy toolchain: the model must only write text.
             agent = await self.create(
                 (web_url or "").strip() or self._default_web_url(),
                 cwd=str(tmp),
-                name="DSH 语音优化（临时）",
+                name="DSH 语音优化（临时·minimal）",
                 permission="read-only",
+                agent_preset="minimal",
             )
             session_id = agent["id"]
             await self.web_send(session_id, str(system_prompt) + "\n\n" + str(user_prompt), "queue")

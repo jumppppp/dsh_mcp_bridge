@@ -637,6 +637,10 @@ class VoiceWindow(QWidget):
                 if getattr(self, "_user_sized", False):
                     win["size"] = "{}x{}".format(self.width(), self.height())
             payload["window"] = win
+            fresh_task = fresh.get("task_optimizer")
+            if isinstance(fresh_task, dict):
+                payload["task_optimizer"] = fresh_task
+                self.task_optimizer_enabled = bool(fresh_task.get("enabled", self.task_optimizer_enabled))
             fresh_idle = fresh.get("idle_stop")
             if isinstance(fresh_idle, dict):
                 payload["idle_stop"] = fresh_idle
@@ -1082,6 +1086,7 @@ class VoiceWindow(QWidget):
             return
         task_opt = (data or {}).get("task_optimizer") or {}
         self.task_optimizer_enabled = bool(task_opt.get("enabled", getattr(self, "task_optimizer_enabled", True)))
+        self._update_action_buttons()
         idle = (data or {}).get("idle_stop") or {}
         self.idle_stop_enabled = bool(idle.get("enabled", self.idle_stop_enabled))
         try:
@@ -1223,6 +1228,8 @@ class VoiceWindow(QWidget):
             return ""
 
     def _on_sessions(self, sessions: list) -> None:
+        sessions = [s for s in (sessions or [])
+                    if not str(s.get("title") or "").startswith("DSH 语音优化")]
         self.sessions = list(sessions or [])
         workspaces = sorted({str(s.get("cwd") or "") for s in self.sessions if s.get("cwd")})
         mapping = self.settings.setdefault("workspace_colors", {})
