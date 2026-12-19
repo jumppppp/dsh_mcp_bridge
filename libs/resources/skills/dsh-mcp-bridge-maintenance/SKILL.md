@@ -228,3 +228,10 @@ python -B tests/live_v2_acceptance.py --transport http
 - `libs/ui/voice_client.py`：`optimize_btn`（位于 reopt 左侧，琥珀色）；`optimize_task()` 设置 `_busy_stage="optimize_task"`、POST 超时 300s；`_on_optimized_task()` 动态把只读 `optimized_prompt_view` 加到 result_card 末尾，显示“优化后的任务提示词（预览）”，不改原话/整理；`_update_action_buttons` 按 `task_optimizer.enabled` 控制显隐；`_sync_window_from_disk` 实时同步开关；日志 `optimize_task`。
 - 面板配置：`task_optimizer`（enabled/context_messages/max_context_chars/workspace_files/system_prompt）；保存时展开原有 settings；密码/密钥脱敏规则见 voice.py `_safe_context_text`。
 - 回归：临时通道实测 `{"final_prompt":"TEST_OK"}`，22.6s；UI 假 API 实测预览创建且原话/整理未变；面板 JS 测试通过。
+
+
+### 2.0.15 修复：临时会话最小化与过滤
+
+- 任务提示词优化的临时会话改用 **minimal Agent 预设**（无重工具链），并在系统提示词中明确“禁止调用工具/执行命令/读写文件/输出思考过程，只输出 JSON”；解决 standard 预设下模型把提示词当任务执行导致 240s 超时的问题。
+- 语音窗口会话下拉过滤标题以 `DSH 语音优化` 开头的临时会话，避免把内部优化会话当成可选目标会话。
+- 端到端实测：51.6s 成功生成结构化任务提示词（`deepseek-v4-flash`，parse_error=False，含背景/目标/范围/非目标/技术要求/验收标准初稿），日志完整；临时会话自动归档，目录清理。
