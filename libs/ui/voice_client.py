@@ -708,7 +708,15 @@ class VoiceWindow(QWidget):
         # 上限放到整屏高度；有结果时主动撑到屏幕 90%，内容区用 Expanding 填充，不留空白
         max_height = max(400, int(area.height())) if area is not None else 1_000_000
         target_90 = int(area.height() * 0.90) if area is not None else 660
-        min_height = min(max_height, 660 if result_visible else 340)
+        # 最小高度取「布局真实下限」与基准值的较大者：选项/结果区展开时不会被拖到挤成一团
+        layout_min = 0
+        if layout is not None:
+            try:
+                layout_min = int(layout.minimumSize().height())
+            except Exception:  # noqa: BLE001
+                layout_min = 0
+        base_min = 660 if result_visible else 340
+        min_height = min(max_height, max(base_min, layout_min + 12))
         width = max(452, self.width() if self.isVisible() else 452)
         content_height = max(min_height, int(self.sizeHint().height()))
         hint_height = min(max_height, max(content_height, target_90) if result_visible else content_height)
