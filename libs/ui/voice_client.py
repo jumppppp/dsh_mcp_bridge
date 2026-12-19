@@ -705,11 +705,13 @@ class VoiceWindow(QWidget):
         result_visible = self.result_card.isVisible()
         screen = self.screen() or QApplication.primaryScreen()
         area = screen.availableGeometry() if screen is not None else None
-        # 窗口最高不超过可用屏幕高度的 90%
-        max_height = max(400, int(area.height() * 0.90)) if area is not None else 1_000_000
+        # 上限放到整屏高度；有结果时主动撑到屏幕 90%，内容区用 Expanding 填充，不留空白
+        max_height = max(400, int(area.height())) if area is not None else 1_000_000
+        target_90 = int(area.height() * 0.90) if area is not None else 660
         min_height = min(max_height, 660 if result_visible else 340)
         width = max(452, self.width() if self.isVisible() else 452)
-        hint_height = min(max_height, max(min_height, int(self.sizeHint().height())))
+        content_height = max(min_height, int(self.sizeHint().height()))
+        hint_height = min(max_height, max(content_height, target_90) if result_visible else content_height)
         self._auto_resize = True
         try:
             self.setMinimumWidth(440)
@@ -985,8 +987,8 @@ class VoiceWindow(QWidget):
         res.addWidget(_label("差异预览", MUTED, 10))
         self.diff_view = QTextBrowser()
         self.diff_view.setOpenExternalLinks(False)
-        self.diff_view.setFixedHeight(50)
-        self.diff_view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.diff_view.setFixedHeight(90)
+        self.diff_view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.diff_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.diff_view.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.diff_view.setStyleSheet(
@@ -1422,7 +1424,8 @@ class VoiceWindow(QWidget):
             if not hasattr(self, "optimized_prompt_view"):
                 self.optimized_prompt_view = QPlainTextEdit()
                 self.optimized_prompt_view.setReadOnly(True)
-                self.optimized_prompt_view.setMinimumHeight(120)
+                self.optimized_prompt_view.setFixedHeight(150)
+                self.optimized_prompt_view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
                 self.result_card.layout().addWidget(_label("优化后的任务提示词（预览）", "#FBBF24", 11))
                 self.result_card.layout().addWidget(self.optimized_prompt_view)
             self.optimized_prompt_view.setPlainText(prompt)
@@ -2143,7 +2146,8 @@ class VoiceWindow(QWidget):
         if not hasattr(self, "optimized_prompt_view"):
             self.optimized_prompt_view = QPlainTextEdit()
             self.optimized_prompt_view.setReadOnly(True)
-            self.optimized_prompt_view.setMinimumHeight(120)
+            self.optimized_prompt_view.setFixedHeight(150)
+            self.optimized_prompt_view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             self.result_card.layout().addWidget(_label("优化后的任务提示词（预览）", "#FBBF24", 11))
             self.result_card.layout().addWidget(self.optimized_prompt_view)
         self.optimized_prompt_view.setPlainText(final)
