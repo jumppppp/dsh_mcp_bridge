@@ -83,6 +83,7 @@ DEFAULT_SETTINGS = {
     "workspace_colors": {},
     "task_optimizer": {
         "enabled": True,
+        "mode": "isolated",
         "system_prompt": DEFAULT_TASK_OPTIMIZER_PROMPT,
         "context_messages": 8,
         "max_context_chars": 8000,
@@ -284,6 +285,21 @@ def parse_task_optimizer_output(text: str) -> dict:
     parsed["raw"] = raw
     parsed["parse_error"] = False
     return parsed
+
+
+def build_fork_optimizer_messages(original: str, cleaned: str, extra_prompt: str,
+                                  settings: dict | None = None) -> tuple[str, str]:
+    """Prompt for a forked session: it already inherits the source conversation context."""
+    cfg = (settings or {}).get("task_optimizer") or {}
+    system = str(cfg.get("system_prompt") or "").strip() or DEFAULT_TASK_OPTIMIZER_PROMPT
+    user = "\n\n".join([
+        "【模式】当前会话分支（fork 自原会话，已继承原会话上下文与工作目录）",
+        "请直接利用本分支已继承的上下文完成下面的任务，不要重新总结全部历史，也不要执行任务本身。",
+        "【用户原话】\n" + _safe_context_text(original, 8000),
+        "【规则整理】\n" + _safe_context_text(cleaned or original, 8000),
+        "【用户附加要求】\n" + _safe_context_text(extra_prompt, 4000),
+    ])
+    return system, user
 
 
 def ollama_catalog(base_url: str = "http://127.0.0.1:11434", timeout: float = 3.0) -> dict:
@@ -612,14 +628,16 @@ def optimize(text: str, cwd: str = "", use_llm: bool = True, settings: dict | No
 
 
 def build_message(prompt: str = "", goal: str = "", plan: str = "",
-                  original: str = "", optimized: str = "") -> str:
-    """Assemble the outgoing message; keep both original and cleaned text."""
+                  original: str = "", optimized: str = "",
+                  optimized_task: str = "") -> str:
+    """Assemble the outgoing message; keep original/cleaned text and optional task prompt."""
     blocks: list[str] = []
     prompt = str(prompt or "").strip()
     goal = str(goal or "").strip()
     plan = str(plan or "").strip()
     original = str(original or "").strip()
     optimized = str(optimized or "").strip()
+    optimized_task = str(optimized_task or "").strip()
     if prompt:
         blocks.append("【附加要求】\n" + prompt)
     if goal:
@@ -630,4 +648,6 @@ def build_message(prompt: str = "", goal: str = "", plan: str = "",
         blocks.append("【原话】\n" + original)
     if optimized and optimized != original:
         blocks.append("【整理】\n" + optimized)
+    if optimized_task:
+        blocks.append("【优化任务】\n" + optimized_task)
     return "\n\n".join(blocks)

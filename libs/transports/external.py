@@ -979,7 +979,8 @@ class ExternalSessions:
         return value if isinstance(value, dict) else {"results": value}
 
     async def voice_optimize_task(self, system_prompt: str, user_prompt: str,
-                                  web_url: str = "") -> dict:
+                                  web_url: str = "", mode: str = "isolated",
+                                  source_session_id: str = "") -> dict:
         """Run a one-off task-prompt optimization in an isolated, archived DSH session.
 
         The current conversation is never used as the execution target. A temporary
@@ -990,6 +991,10 @@ class ExternalSessions:
         import tempfile
         import time as _time
 
+        if mode == "fork":
+            return await self._voice_optimize_fork(system_prompt, user_prompt,
+                                                   (web_url or "").strip(),
+                                                   source_session_id)
         tmp = Path(tempfile.mkdtemp(prefix="dsh-voice-opt-"))
         agent = None
         started = _time.time()
@@ -1027,6 +1032,52 @@ class ExternalSessions:
                     pass
             try:
                 shutil.rmtree(tmp, ignore_errors=True)
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _voice_optimize_fork(self, system_prompt: str, user_prompt: str,
+                                     web_url: str, source_session_id: str) -> dict:
+        """Run the optimizer in a fork of the source session, then archive the fork.
+
+        DSH exposes session/fork but no session delete API: the branch must be
+        archived, never physically removed. Fork inherits the source preset
+        (usually standard), so this mode is slower and more expensive than the
+        isolated minimal-session mode.
+        """
+        import time as _time
+
+        if not source_session_id:
+            raise ValueError("fork 模式需要 source_session_id")
+        started = _time.time()
+        await self.web_execution_target(source_session_id, web_url)
+        fork = await self.web_fork(source_session_id, web_url=web_url)
+        fork_id = str((fork or {}).get("sessionId") or (fork or {}).get("id")
+                      or ((fork or {}).get("session") or {}).get("id") or "")
+        if not fork_id:
+            raise RuntimeError("session/fork 未返回新会话 id")
+        try:
+            await self.web_send(fork_id, str(system_prompt) + "\n\n" + str(user_prompt), "queue")
+            settled = await self.manager.wait(fork_id, 240)
+            answer = str(settled.get("answer") or "").strip()
+            outcome = settled.get("wait_outcome")
+            status = settled.get("status")
+            if not answer and outcome != "settled":
+                raise RuntimeError("fork 优化会话未在 240 秒内完成（{} / {}）".format(outcome, status))
+            return {
+                "answer": answer,
+                "optimizer_session_id": fork_id,
+                "source_session_id": source_session_id,
+                "mode": "fork",
+                "wait_outcome": outcome,
+                "status": status,
+                "model": settled.get("model") or "",
+                "provider": settled.get("provider") or "",
+                "seconds": round(_time.time() - started, 1),
+                "note": "fork 会话已归档；DSH 没有删除会话 API，无法物理删除分支",
+            }
+        finally:
+            try:
+                await self.web_archive(fork_id, True, stop_activity=True)
             except Exception:  # noqa: BLE001
                 pass
 

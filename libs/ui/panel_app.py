@@ -1829,9 +1829,16 @@ def create_app(service: BridgeService | None = None) -> Flask:
             except Exception:  # noqa: BLE001
                 history = {"events": []}
         workspace = voice.collect_workspace_context(str(session.get("cwd") or ""), settings)
-        system, user = voice.build_task_optimizer_messages(
-            original, cleaned or original, str(payload.get("prompt") or ""),
-            session, history.get("events") or [], workspace, settings)
+        opt_mode = str(payload.get("mode") or "isolated")
+        if opt_mode not in ("isolated", "fork"):
+            opt_mode = "isolated"
+        if opt_mode == "fork":
+            system, user = voice.build_fork_optimizer_messages(
+                original, cleaned or original, str(payload.get("prompt") or ""), settings)
+        else:
+            system, user = voice.build_task_optimizer_messages(
+                original, cleaned or original, str(payload.get("prompt") or ""),
+                session, history.get("events") or [], workspace, settings)
         started = time.time()
         voice.voice_log("optimize_task", ok=True, stage="start", session_id=sid,
                         original_chars=len(original), cleaned_chars=len(cleaned),
@@ -1839,7 +1846,8 @@ def create_app(service: BridgeService | None = None) -> Flask:
                         history_events=len(history.get("events") or []))
         try:
             result = service.call(
-                manager().external.voice_optimize_task(system, user), timeout=300)
+                manager().external.voice_optimize_task(system, user, mode=opt_mode,
+                                                       source_session_id=sid), timeout=300)
         except Exception as error:  # noqa: BLE001
             detail = str(error)[:240]
             voice.voice_log("optimize_task", ok=False, error=detail, session_id=sid,
@@ -1848,6 +1856,7 @@ def create_app(service: BridgeService | None = None) -> Flask:
         parsed = voice.parse_task_optimizer_output(result.get("answer") or "")
         record = {
             "kind": "optimize_task",
+            "mode": opt_mode,
             "session_id": sid,
             "session_title": str(session.get("title") or session.get("name") or ""),
             "workspace": str(session.get("cwd") or ""),
@@ -1874,6 +1883,7 @@ def create_app(service: BridgeService | None = None) -> Flask:
             "parsed": parsed, "model": result.get("model") or "",
             "provider": result.get("provider") or "",
             "optimizer_session_id": result.get("optimizer_session_id") or "",
+            "mode": opt_mode, "note": result.get("note") or "",
             "seconds": result.get("seconds") or round(time.time() - started, 2),
             "context": {"workspace_chars": workspace.get("chars", 0),
                         "history_events": len(history.get("events") or []),
@@ -1943,7 +1953,8 @@ def create_app(service: BridgeService | None = None) -> Flask:
             return _json_error("mode must be queue or steer")
         message = voice.build_message(payload.get("prompt", ""), payload.get("goal", ""),
                                       payload.get("plan", ""), payload.get("original", ""),
-                                      payload.get("optimized", ""))
+                                      payload.get("optimized", ""),
+                                      payload.get("optimized_task", ""))
         if not message.strip():
             return _json_error("no content to send")
         try:
@@ -1960,6 +1971,7 @@ def create_app(service: BridgeService | None = None) -> Flask:
             "original": str(payload.get("original") or ""),
             "optimized": str(payload.get("optimized") or ""),
             "message": message,
+            "optimized_task": str(payload.get("optimized_task") or ""),
         }
         try:
             value = service.call(manager().external.web_send(sid, message, mode), timeout=120)
@@ -4068,6 +4080,10 @@ async function renderVoice(){
       <p class="muted small">使用独立临时会话调用 DeepSeek V4 级模型（不污染当前会话），结合会话/工作区上下文生成详细任务提示词预览；结果不自动替换、不自动发送。</p>
       <div class="grid2">
         <div class="field"><label>启用“优化”按钮</label><label><input type="checkbox" class="sel" id="vOptEnabled" ${(settings.task_optimizer || {}).enabled !== false ? "checked" : ""}> 启用</label></div>
+        <div class="field"><label>优化模式</label><select id="vOptMode">
+          <option value="isolated" ${((settings.task_optimizer || {}).mode || "isolated") === "isolated" ? "selected" : ""}>隔离临时会话（快，推荐）</option>
+          <option value="fork" ${((settings.task_optimizer || {}).mode === "fork") ? "selected" : ""}>会话分支 fork（继承完整上下文，慢/只能归档）</option>
+        </select><span class="hint">fork 继承当前会话 preset 与工具链，耗时和 token 成本更高；DSH 无删除会话 API，只能归档。</span></div>
         <div class="field"><label>上下文对话条数</label><input id="vOptMsgs" type="number" min="1" max="30" value="${esc((settings.task_optimizer || {}).context_messages ?? 8)}"></div>
         <div class="field"><label>上下文最大字符数</label><input id="vOptChars" type="number" min="1000" max="30000" step="500" value="${esc((settings.task_optimizer || {}).max_context_chars ?? 8000)}"></div>
         <div class="field"><label>读取的工作区文件（逗号分隔）</label><input id="vOptFiles" value="${esc(((settings.task_optimizer || {}).workspace_files || []).join(", "))}"></div>
@@ -4123,6 +4139,7 @@ async function renderVoice(){
       task_optimizer: {
         ...(settings.task_optimizer || {}),
         enabled: $("vOptEnabled").checked,
+        mode: $("vOptMode").value,
         context_messages: Math.min(30, Math.max(1, Number($("vOptMsgs").value) || 8)),
         max_context_chars: Math.min(30000, Math.max(1000, Number($("vOptChars").value) || 8000)),
         workspace_files: $("vOptFiles").value.split(",").map(s => s.trim()).filter(Boolean),

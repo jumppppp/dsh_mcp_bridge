@@ -252,10 +252,10 @@ class ResizableTextEdit(QPlainTextEdit):
     """Plain-text editor whose hint stays compact but grows when the window is enlarged."""
 
     def sizeHint(self) -> QSize:
-        return QSize(260, 66)
+        return QSize(300, 88)
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(140, 48)
+        return QSize(180, 64)
 
 
 def build_diff_html(original: str, optimized: str) -> str:
@@ -639,7 +639,11 @@ class VoiceWindow(QWidget):
             payload["window"] = win
             fresh_task = fresh.get("task_optimizer")
             if isinstance(fresh_task, dict):
-                payload["task_optimizer"] = fresh_task
+                local_task = payload.get("task_optimizer") or {}
+                merged_task = dict(fresh_task)
+                if local_task.get("mode"):
+                    merged_task["mode"] = local_task["mode"]
+                payload["task_optimizer"] = merged_task
                 self.task_optimizer_enabled = bool(fresh_task.get("enabled", self.task_optimizer_enabled))
             fresh_idle = fresh.get("idle_stop")
             if isinstance(fresh_idle, dict):
@@ -693,7 +697,7 @@ class VoiceWindow(QWidget):
             pass
         self.updateGeometry()
         result_visible = self.result_card.isVisible()
-        min_height = 560 if result_visible else 320
+        min_height = 660 if result_visible else 340
         width = max(452, self.width() if self.isVisible() else 452)
         hint_height = max(min_height, int(self.sizeHint().height()))
         self._auto_resize = True
@@ -867,6 +871,18 @@ class VoiceWindow(QWidget):
         opt = QVBoxLayout(self.options_panel)
         opt.setContentsMargins(0, 2, 0, 0)
         opt.setSpacing(5)
+        mode_head = QHBoxLayout()
+        mode_head.addWidget(_label("优化模式", MUTED, 11))
+        self.mode_box = QComboBox()
+        self.mode_box.addItem("隔离临时会话（推荐）", "isolated")
+        self.mode_box.addItem("会话分支 fork（继承上下文）", "fork")
+        self.mode_box.setToolTip("隔离：轻量、minimal 预设、自动归档；fork：继承会话上下文，成本高且只能归档")
+        saved_mode = str((self.settings.get("task_optimizer") or {}).get("mode") or "isolated")
+        idx = self.mode_box.findData(saved_mode)
+        self.mode_box.setCurrentIndex(idx if idx >= 0 else 0)
+        self.mode_box.currentIndexChanged.connect(self._on_opt_mode_change)
+        mode_head.addWidget(self.mode_box, 1)
+        opt.addLayout(mode_head)
         mic_head = QHBoxLayout()
         mic_head.addWidget(_label("麦克风", MUTED, 11))
         self.device_box = QComboBox()
@@ -992,7 +1008,6 @@ class VoiceWindow(QWidget):
             "QPushButton:hover { background:rgba(245,158,11,0.22); color:#FEF3C7; }"
             "QPushButton:disabled { color:#64748B; border-color:#334155; background:transparent; }")
         self.optimize_btn.clicked.connect(self.optimize_task)
-        foot.addWidget(self.optimize_btn)
         self.reopt_btn = QPushButton("重新整理")
         self.reopt_btn.setFixedSize(84, 34)
         self.reopt_btn.setCursor(Qt.PointingHandCursor)
@@ -1003,30 +1018,52 @@ class VoiceWindow(QWidget):
             "QPushButton:hover { background:rgba(59,130,246,0.24); color:#EFF6FF; }"
             "QPushButton:disabled { color:#64748B; border-color:#334155; background:transparent; }")
         self.reopt_btn.clicked.connect(self.reoptimize_all)
-        foot.addWidget(self.reopt_btn)
-        foot.addWidget(self.clear_btn)
-        self.send_btn = QPushButton("发送")
-        self.send_btn.setFixedSize(96, 34)
+        self.send_opt_btn = QPushButton("发送优化内容")
+        self.send_opt_btn.setFixedSize(112, 34)
+        self.send_opt_btn.setCursor(Qt.PointingHandCursor)
+        self.send_opt_btn.setToolTip("把【优化后的任务提示词】作为【优化任务】字段，连同原话/整理一起发送")
+        self.send_opt_btn.setStyleSheet(
+            "QPushButton { color:#FEF3C7; background:#B45309; border:none; border-radius:9px;"
+            " font-size:12px; font-weight:600; }"
+            "QPushButton:hover { background:#92400E; }"
+            "QPushButton:disabled { background:#1F2937; color:#64748B; }")
+        self.send_opt_btn.clicked.connect(self.send_optimized)
+        self.send_row = QHBoxLayout()
+        self.send_row.addStretch(1)
+        self.send_row.addWidget(self.send_opt_btn)
+        self.send_row.addSpacing(6)
+        self.send_btn = QPushButton("发送整理")
+        self.send_btn.setFixedSize(92, 34)
         self.send_btn.setCursor(Qt.PointingHandCursor)
+        self.send_btn.setToolTip("发送【附加要求】【原话】【整理】")
         self.send_btn.setStyleSheet(
             "QPushButton { color:white; background:#16A34A; border:none; border-radius:9px;"
             " font-size:13px; font-weight:600; }"
             "QPushButton:hover { background:#15803D; }"
             "QPushButton:disabled { background:#1F2937; color:#64748B; }")
         self.send_btn.clicked.connect(self.send)
-        foot.addWidget(self.send_btn)
+        self.send_row.addWidget(self.send_btn)
         self.size_grip = QSizeGrip(self)
         self.size_grip.setFixedSize(16, 16)
         self.size_grip.setToolTip("拖动调整窗口大小；窗口及结果框均可拉伸")
-        foot.addWidget(self.size_grip, 0, Qt.AlignmentFlag.AlignBottom)
+        self.send_row.addWidget(self.size_grip, 0, Qt.AlignmentFlag.AlignBottom)
+        self.action_row = QHBoxLayout()
+        self.action_row.setSpacing(8)
+        self.action_row.addStretch(1)
+        self.action_row.addWidget(self.optimize_btn)
+        self.action_row.addWidget(self.reopt_btn)
+        self.action_row.addWidget(self.clear_btn)
         layout.addLayout(foot)
+        layout.addLayout(self.action_row)
+        layout.addLayout(self.send_row)
 
         self.setStyleSheet(self._global_css())
-        self.setMinimumSize(440, 320)
-        self.resize(452, 500)
+        self.setMinimumSize(440, 340)
+        self.resize(452, 520)
         self.send_btn.setEnabled(False)
         self.reopt_btn.setEnabled(False)
         self.optimize_btn.setEnabled(False)
+        self.send_opt_btn.setEnabled(False)
 
     def _global_css(self) -> str:
         return """
@@ -1086,6 +1123,13 @@ class VoiceWindow(QWidget):
             return
         task_opt = (data or {}).get("task_optimizer") or {}
         self.task_optimizer_enabled = bool(task_opt.get("enabled", getattr(self, "task_optimizer_enabled", True)))
+        if hasattr(self, "mode_box"):
+            want_mode = str(task_opt.get("mode") or "isolated")
+            idx = self.mode_box.findData(want_mode)
+            if idx >= 0 and idx != self.mode_box.currentIndex():
+                self.mode_box.blockSignals(True)
+                self.mode_box.setCurrentIndex(idx)
+                self.mode_box.blockSignals(False)
         self._update_action_buttons()
         idle = (data or {}).get("idle_stop") or {}
         self.idle_stop_enabled = bool(idle.get("enabled", self.idle_stop_enabled))
@@ -1318,6 +1362,9 @@ class VoiceWindow(QWidget):
         self.transcript_parts = []
         self._auto_note = False
         self._set_results("", "")
+        self._optimized_prompt = ""
+        if hasattr(self, "optimized_prompt_view"):
+            self.optimized_prompt_view.setPlainText("")
         self.meta_label.setText("")
         self.result_card.setVisible(False)
         self.progress.setVisible(False)
@@ -1333,6 +1380,8 @@ class VoiceWindow(QWidget):
         busy = bool(getattr(self, "recording", False)) or self.mic.mode == "busy"
         pending = bool(getattr(self, "_pending_send", False))
         self.reopt_btn.setEnabled(bool(self.original_edit.toPlainText().strip()) and not busy and not pending)
+        if hasattr(self, "send_opt_btn"):
+            self.send_opt_btn.setEnabled(bool(getattr(self, "_optimized_prompt", "")) and not busy and not pending)
         self.optimize_btn.setVisible(bool(getattr(self, "task_optimizer_enabled", True)))
         self.optimize_btn.setEnabled(bool(self.original_edit.toPlainText().strip()) and not busy and not pending
                                       and bool(getattr(self, "task_optimizer_enabled", True)))
@@ -1473,6 +1522,14 @@ class VoiceWindow(QWidget):
         pos = self.device_box.findData(saved) if saved is not None else -1
         self.device_box.setCurrentIndex(pos if pos >= 0 else 0)
         self.device_box.blockSignals(False)
+
+    def _on_opt_mode_change(self, *_args) -> None:
+        self.settings.setdefault("task_optimizer", {})["mode"] = self.mode_box.currentData() or "isolated"
+        self._save_settings()
+        if self.mode_box.currentData() == "fork":
+            self._flash("fork 模式：继承当前会话上下文；较慢，只能归档不能删除分支")
+        else:
+            self._flash("隔离模式：轻量临时会话，自动归档并清理")
 
     def _on_device_change(self, *_args) -> None:
         self.settings["input_device"] = self.device_box.currentData()
@@ -1812,6 +1869,8 @@ class VoiceWindow(QWidget):
                     original_chars=len(str(result.get("original") or "")),
                     optimized_chars=len(str(result.get("optimized") or "")),
                     seconds=round(time.time() - getattr(self, "_optimize_start", time.time()), 2))
+        self._user_sized = False
+        self._user_sized = False
         new_original = str(result.get("original") or "")
         new_optimized = str(result.get("optimized") or result.get("cleaned") or "")
         self._set_results(self._combine(self._orig_base, new_original),
@@ -1931,6 +1990,7 @@ class VoiceWindow(QWidget):
             "original": original,
             "cleaned": cleaned,
             "prompt": self.prompt_edit.toPlainText().strip(),
+            "mode": self.mode_box.currentData() if hasattr(self, "mode_box") else "isolated",
         }
         self._busy_start = time.time()
         self._busy_stage = "optimize_task"
@@ -1969,6 +2029,8 @@ class VoiceWindow(QWidget):
             self.result_card.layout().addWidget(_label("优化后的任务提示词（预览）", "#FBBF24", 11))
             self.result_card.layout().addWidget(self.optimized_prompt_view)
         self.optimized_prompt_view.setPlainText(final)
+        self._user_sized = False
+        self._user_sized = False
         self.result_card.setVisible(True)
         context = result.get("context") or {}
         self.meta_label.setText("优化 · {} · {}s · 上下文 {} 字 / {} 条事件".format(
@@ -1993,6 +2055,72 @@ class VoiceWindow(QWidget):
         self.send_btn.setEnabled(bool(original.strip() or optimized.strip()))
 
     # -- send ------------------------------------------------------------
+    def send_optimized(self) -> None:
+        session = self.current_session
+        if not session:
+            QMessageBox.information(self, "未选择会话", "请先选择目标会话")
+            return
+        optimized_prompt = str(getattr(self, "_optimized_prompt", "") or "").strip()
+        if not optimized_prompt:
+            QMessageBox.information(self, "没有优化内容", "请先点“优化”生成任务提示词")
+            return
+        original = self.original_edit.toPlainText().strip()
+        cleaned = self.optimized_edit.toPlainText().strip()
+        mode = "steer" if self.steer_btn.isChecked() else "queue"
+        prompt_text = self.prompt_edit.toPlainText().strip()
+        preview = "\n\n".join(part for part in (
+            "【附加要求】\n" + prompt_text if prompt_text else "",
+            "【原话】\n" + original if original else "",
+            "【整理】\n" + cleaned if cleaned else "",
+            "【优化任务】\n" + optimized_prompt,
+        ) if part)
+        if QMessageBox.question(
+                self, "确认发送优化内容",
+                "将向会话「{}」发送：附加要求 / 原话 / 整理 / 优化任务。\n\n"
+                "优化任务长度：{} 字。\n\n确认发送？".format(
+                    str(session.get("title") or session.get("session_id"))[:36], len(optimized_prompt)),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        payload = {
+            "session_id": str(session.get("session_id") or ""),
+            "title": str(session.get("title") or session.get("name") or ""),
+            "workspace": str(session.get("cwd") or ""),
+            "recorded_at": str(getattr(self, "_recorded_at", "") or ""),
+            "mode": mode,
+            "prompt": prompt_text,
+            "original": original,
+            "optimized": cleaned,
+            "optimized_task": optimized_prompt,
+        }
+        fingerprint = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        if self._last_sent == fingerprint and getattr(self, "_last_sent_sid", "") == payload["session_id"]:
+            if QMessageBox.question(
+                    self, "重复发送优化内容",
+                    "这次优化内容已向当前会话发送过一次，是否仍然再发送一次？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                self._flash("已取消重复发送")
+                return
+        self._pending_send = True
+        self._update_action_buttons()
+        self.state_label.setText("发送优化内容中…")
+
+        def work():
+            try:
+                api("/api/voice/send", "POST", payload, timeout=120)
+                _client_log("send_optimized", ok=True, session_id=payload["session_id"], chars=len(preview))
+                self._events.emit("sent", {"message": "已发送优化内容（{}）".format(
+                    "插话" if mode == "steer" else "队列"),
+                    "fingerprint": json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                    "sid": payload["session_id"]})
+            except Exception as error:  # noqa: BLE001
+                _client_log("send_optimized", ok=False, error=str(error)[:200], session_id=payload["session_id"])
+                self._pending_send = False
+                self._update_action_buttons()
+                self._events.emit("error", "发送优化内容失败：" + str(error)[:140])
+        threading.Thread(target=work, daemon=True).start()
+
     def send(self) -> None:
         session = self.current_session
         if not session:
