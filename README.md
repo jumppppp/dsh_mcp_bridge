@@ -64,6 +64,8 @@ DSH MCP Bridge 通过 DSH 自带的 Web RPC 完成上述事情，对外只暴露
 | 回调 | 回调地址与投递记录 |
 | 自检 | 环境诊断（Python、DSH、端口、权限） |
 | 日志 | 运行日志查看 |
+| 系统托盘 | 状态（MCP / DSH Web）、打开面板、启动/停止 MCP、语音输入入口；随面板自动启动 |
+| 语音输入窗口 | 独立桌面小窗（置顶/半透明/可拖动）：选工作区与会话、队列/插话、目标/计划、附加提示词、DSH 官方语音识别、原话与整理双版本预览后发送 |
 
 ### 3.2 MCP 工具
 
@@ -124,9 +126,9 @@ DSH MCP Bridge 通过 DSH 自带的 Web RPC 完成上述事情，对外只暴露
 ```bash
 git clone <your-repo-url>
 cd dsh_mcp_bridge
-python -m pip install -r requirements.txt
+python -m pip install -r requirements.txt   # 含托盘/语音所需 pystray、Pillow、sounddevice
 
-# 启动面板（默认同时启动 MCP 服务）
+# 启动面板（默认同时启动 MCP 服务与系统托盘）
 python main.py panel --port 8765 --http-port 8770
 ```
 
@@ -184,6 +186,7 @@ Token 在 `data/state/http.token`（或启动时 `--token` 指定）：
 | `DSH_WEB_PORT` | DSH Web 端口 | `3080` |
 | `DSH_BACKUP_DIR` | 备份输出目录 | `<项目>/data/backups` |
 | `DSH_BACKUP_SCHEDULER` | `0` 关闭定时备份线程 | 开启（定时备份本身默认关闭） |
+| `DSH_NO_TRAY` | `1` 关闭随面板启动的系统托盘 | 开启（Windows） |
 | `DSH_PANEL_TOKEN` | 面板非回环访问所需 Token | 空（仅回环） |
 
 ## 12. 备份与跨机迁移
@@ -290,6 +293,8 @@ Browser    ──HTTP────────▶ Control panel  :8765 ──┼�
 
 **Panel pages**: overview, tasks, Web sessions, prompt generator, memos, preamble, call log, backup/restore, services, MCP, workspaces, callbacks, self-check, logs.
 
+**Desktop tray & voice input (Windows)**: tray shows MCP / DSH Web status, opens the panel, starts/stops MCP services and launches the voice window. The voice window stays on top, adjustable opacity, draggable; pick workspace/session, queue or steer mode, optional goal/plan and prompt, DSH built-in speech-to-text, preview original + cleaned text before sending.
+
 **MCP tools**: `dsh_session` (incl. `path` — file path lookup only), `dsh_task`, `dsh_message`, `dsh_runtime`, `dsh_event`, `dsh_workspace` — each routed by `action`.
 
 **Backup**: category-based archive, `manifest.json` + sha256, compare, restore with safety backup, optional schedule (off by default), cross-machine verification/fix.
@@ -344,7 +349,7 @@ python -m pip install -r requirements.txt
 python main.py panel --port 8765 --http-port 8770
 ```
 
-Open <http://127.0.0.1:8765> and start/connect DSH Web under **Services**.
+Open <http://127.0.0.1:8765> and start/connect DSH Web under **Services**. The tray starts with the panel on Windows (`DSH_NO_TRAY=1` disables); the voice window uses the DSH built-in speech engine and an optional local Ollama small model for correction (settings in `data/state/voice-settings.json`).
 
 ### 9. MCP client setup
 
@@ -384,6 +389,7 @@ dsh_event    task_id=... after=0 progress=true tools=true
 | `DSH_WEB_PORT` | DSH Web port | `3080` |
 | `DSH_BACKUP_DIR` | Backup output directory | `<project>/data/backups` |
 | `DSH_BACKUP_SCHEDULER` | `0` disables scheduler thread | enabled (schedule itself off) |
+| `DSH_NO_TRAY` | `1` disables tray auto-start | enabled (Windows) |
 | `DSH_PANEL_TOKEN` | Required for non-loopback panel | empty (loopback only) |
 
 ### 12. Backup & migration

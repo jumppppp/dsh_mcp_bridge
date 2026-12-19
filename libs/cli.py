@@ -11,6 +11,8 @@ Usage:
   python main.py panel [--port 8765] [--http-port 8770]
   python main.py http [--host 127.0.0.1] [--port 8770]
   python main.py http start|stop|status
+  python main.py voice
+  python main.py tray
   python main.py db [stats|checkpoint|vacuum --yes]
   python main.py doctor [--json]
 """
@@ -33,6 +35,14 @@ def main(argv: list[str] | None = None) -> int:
     if command == "mcp":
         print("stdio MCP 已移除：仅提供 Streamable HTTP (python main.py http [start])。", file=sys.stderr)
         return 2
+
+    if command == "voice":
+        from .ui import voice_client
+        return voice_client.main(rest)
+
+    if command == "tray":
+        from .ui import tray_app
+        return tray_app.main(rest)
 
     if command == "db":
         from .core import db_admin

@@ -1720,6 +1720,86 @@ def create_app(service: BridgeService | None = None) -> Flask:
         _record_call("web_send", session_id, {"task": task[:80]})
         return jsonify({"accepted": True, "status": value.get("status"), "mode": payload.get("mode", "queue"), "execution_confirmed": False})
 
+    # -- voice input (tray client) -----------------------------------------
+    @app.get("/api/voice/catalog")
+    def voice_catalog_route() -> Response:
+        try:
+            return jsonify(service.call(manager().external.web_speech_catalog(), timeout=20))
+        except Exception as error:  # noqa: BLE001
+            return _json_error(str(error)[:240], 502)
+
+    @app.get("/api/voice/settings")
+    def voice_settings_get() -> Response:
+        from ..core import voice
+        return jsonify(voice.load_settings())
+
+    @app.put("/api/voice/settings")
+    def voice_settings_put() -> Response:
+        from ..core import voice
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return _json_error("invalid settings body")
+        try:
+            return jsonify(voice.save_settings(payload))
+        except Exception as error:  # noqa: BLE001
+            return _json_error(str(error)[:200], 500)
+
+    @app.post("/api/voice/optimize")
+    def voice_optimize_route() -> Response:
+        from ..core import voice
+        payload = request.get_json(silent=True) or {}
+        text = str(payload.get("text") or "")
+        if not text.strip():
+            return _json_error("text required")
+        cwd = str(payload.get("cwd") or "")
+        if not cwd and payload.get("session_id"):
+            try:
+                cwd = str(manager().get(str(payload["session_id"])).get("cwd") or "")
+            except Exception:  # noqa: BLE001
+                cwd = ""
+        try:
+            value = voice.optimize(text, cwd, use_llm=payload.get("use_llm", True) is not False)
+        except Exception as error:  # noqa: BLE001
+            return _json_error(str(error)[:240], 500)
+        return jsonify(value)
+
+    @app.post("/api/voice/transcribe")
+    def voice_transcribe_route() -> Response:
+        payload = request.get_json(silent=True) or {}
+        audio = str(payload.get("audio_base64") or "")
+        if not audio:
+            return _json_error("audio_base64 required")
+        try:
+            value = service.call(manager().external.web_speech_transcribe(
+                audio, str(payload.get("provider_id") or ""),
+                str(payload.get("language") or "auto")), timeout=200)
+        except Exception as error:  # noqa: BLE001
+            return _json_error(str(error)[:240], 502)
+        return jsonify(value)
+
+    @app.post("/api/voice/send")
+    def voice_send_route() -> Response:
+        from ..core import voice
+        payload = request.get_json(silent=True) or {}
+        sid = str(payload.get("session_id") or "").strip()
+        mode = str(payload.get("mode") or "queue")
+        if not sid:
+            return _json_error("session_id required")
+        if mode not in ("queue", "steer"):
+            return _json_error("mode must be queue or steer")
+        message = voice.build_message(payload.get("prompt", ""), payload.get("goal", ""),
+                                      payload.get("plan", ""), payload.get("original", ""),
+                                      payload.get("optimized", ""))
+        if not message.strip():
+            return _json_error("no content to send")
+        try:
+            value = service.call(manager().external.web_send(sid, message, mode), timeout=120)
+        except Exception as error:  # noqa: BLE001
+            return _json_error(str(error)[:240], 502)
+        _record_call("voice_send", sid, {"mode": mode, "chars": len(message)})
+        return jsonify({"accepted": True, "status": value.get("status"), "mode": mode,
+                        "execution_confirmed": False})
+
     @app.post("/api/web-sessions/<session_id>/pin")
     def web_session_pin_route(session_id: str) -> Response:
         payload = request.get_json(silent=True) or {}
@@ -4557,6 +4637,13 @@ def main(argv: list[str] | None = None) -> int:
     # DSH Web 自启：默认关闭；仅当面板设置开启（或 env 强制）且 Web 未运行时拉起。
     threading.Thread(target=_autostart_dsh_web, args=(service,), daemon=True,
                      name="dsh-web-autostart").start()
+
+    if os.name == "nt" and os.environ.get("DSH_NO_TRAY", "0") != "1":
+        try:
+            from .tray_app import ensure_tray
+            ensure_tray()
+        except Exception as error:  # noqa: BLE001
+            print(f"tray start failed (panel continues): {error}", flush=True)
 
     app = create_app(service)
     print(f"DSH MCP Bridge 控制台: http://{args.host}:{args.port}", flush=True)

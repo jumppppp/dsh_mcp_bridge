@@ -109,3 +109,11 @@ python -B tests/live_v2_acceptance.py --transport http
 - `libs/core/session_store.py`: `resolve_session_files(session_id)` 只读定位 `DSH_HOME/sessions/<bucket>/<session_id>/` 及 `session.v4.jsonl.zstd`；拒绝非法 ID/路径穿越，永远不读内容、不写盘。
 - 工具面：`dsh_session(action="path")`；description 与返回 `note` 都声明“只返回路径；操作会话文件须以生产环境为准、先备份/建回滚预案”。
 - 回归：`tests/test_session_path.py`（隔离临时 DSH_HOME，5 用例）；`tests/run_acceptance.py` 已包含。
+
+## 语音输入客户端与托盘（2.0.3+）
+
+- `libs/ui/tray_app.py`：pystray+Pillow 托盘（状态/打开面板/启停 MCP/强制停止/语音/退出），`ensure_tray()` 由面板 main 在 Windows 自动拉起；`DSH_NO_TRAY=1` 关闭。状态读取需给面板 `/api/pulse` 6 秒超时（实测 1.7s）。
+- `libs/ui/voice_client.py`：Tkinter 置顶/半透明/可拖动浮窗；sounddevice 16k 录音 + 能量 VAD 分段；单实例 `data/state/voice.pid`。
+- `libs/core/voice.py`：规则去口水词 + 项目目录名/词表模糊纠错 + 可选 Ollama 仅纠错（gemma3:latest 实测可用；内容保真校验 coverage≥0.9，失败回退规则版）；`build_message` 顺序【附加要求】【目标】【计划】【原话】【整理】。设置 `data/state/voice-settings.json`（全局/按会话提示词、目标、计划、窗口置顶/透明度/位置）。
+- 面板 API：`/api/voice/catalog|transcribe|optimize|send|settings`；`/api/voice/send` 复用 `external.web_send` 权限守卫。
+- 回归：`tests/test_voice_core.py`；麦克风/托盘/Ollama 属真实桌面项需人工验收（隔离面板已验 catalog/optimize/transcribe/错误路径）。

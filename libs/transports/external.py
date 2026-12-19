@@ -1021,6 +1021,24 @@ class ExternalSessions:
                 "path": str(path), "media_type": media_type,
                 "bytes": path.stat().st_size}
 
+    async def web_speech_catalog(self, web_url: str = "") -> dict:
+        """DSH built-in speech-to-text providers, selection and recording limits."""
+        client = await self._web_client(web_url)
+        value = await client.rpc("speech/catalog", {})
+        return value if isinstance(value, dict) else {"providers": [], "selection": {}}
+
+    async def web_speech_transcribe(self, audio_base64: str, provider_id: str = "",
+                                    language: str = "auto", web_url: str = "") -> dict:
+        """Transcribe canonical 16 kHz mono PCM16 WAV (base64) via DSH speech API."""
+        client = await self._web_client(web_url)
+        request = {"audioBase64": str(audio_base64 or "")}
+        if provider_id:
+            request["providerId"] = provider_id
+        if language:
+            request["language"] = language
+        value = await client.rpc("speech/transcribe", {"request": request}, timeout=180)
+        return value if isinstance(value, dict) else {"text": str(value or "")}
+
     async def web_model_catalog(self, web_url: str = "") -> dict:
         """模型选择器的数据源（网页模型下拉）：default/routableProviders/groups。"""
         client = await self._web_client(web_url)

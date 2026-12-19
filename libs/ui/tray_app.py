@@ -1,0 +1,299 @@
+"""Windows system tray for DSH MCP Bridge: status + quick actions + voice entry."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import webbrowser
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+PANEL = "http://127.0.0.1:8765"
+MCP_HEALTH = "http://127.0.0.1:8770/health"
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _state_dir() -> Path:
+    try:
+        from ..core.platform import locations
+        return locations().state
+    except Exception:  # noqa: BLE001
+        return ROOT / "data" / "state"
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            code = ctypes.c_ulong()
+            kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            kernel32.CloseHandle(handle)
+            return code.value == 259
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _read_pid(name: str) -> int:
+    try:
+        return int((_state_dir() / name).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def _write_pid(name: str, pid: int) -> None:
+    try:
+        path = _state_dir() / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(pid), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _remove_pid(name: str) -> None:
+    try:
+        path = _state_dir() / name
+        if path.is_file() and _read_pid(name) == os.getpid():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def _get(url: str, timeout: float = 1.5) -> dict:
+    with _OPENER.open(url, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8") or "{}")
+
+
+def _post(url: str, body: dict | None = None, timeout: float = 8.0) -> dict:
+    data = json.dumps(body or {}, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(url, data=data, method="POST",
+                                     headers={"Content-Type": "application/json"})
+    with _OPENER.open(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8") or "{}")
+
+
+def snapshot() -> dict:
+    """Collect panel/MCP/DSH Web status without raising."""
+    state = {"panel": False, "mcp": False, "mcp_pid": 0, "web": False, "web_port": 3080,
+             "active": 0}
+    try:
+        pulse = _get(PANEL + "/api/pulse", timeout=6.0)
+        state["panel"] = True
+        http_info = pulse.get("http") or {}
+        state["mcp"] = bool(http_info.get("running"))
+        state["mcp_pid"] = int(http_info.get("pid") or 0)
+        state["active"] = len(pulse.get("running") or [])
+    except Exception:  # noqa: BLE001
+        try:
+            _get(MCP_HEALTH)
+            state["mcp"] = True
+        except Exception:  # noqa: BLE001
+            state["mcp"] = False
+    if state["panel"]:
+        try:
+            web = _get(PANEL + "/api/web/status", timeout=5.0)
+            state["web"] = bool(web.get("running"))
+            state["web_port"] = int(web.get("port") or 3080)
+        except Exception:  # noqa: BLE001
+            state["web"] = False
+    else:
+        import socket
+        try:
+            with socket.create_connection(("127.0.0.1", 3080), timeout=0.5):
+                state["web"] = True
+        except OSError:
+            state["web"] = False
+    return state
+
+
+def _spawn(args: list[str]) -> subprocess.Popen:
+    flags = 0
+    if os.name == "nt":
+        flags = 0x00000008 | 0x08000000 | 0x00000200  # DETACHED | NO_WINDOW | NEW_GROUP
+    env = {**os.environ, "PYTHONUTF8": "1"}
+    return subprocess.Popen(args, cwd=str(ROOT), env=env, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                            creationflags=flags, start_new_session=os.name != "nt")
+
+
+def ensure_voice() -> bool:
+    pid = _read_pid("voice.pid")
+    if _pid_alive(pid):
+        return False
+    _spawn([sys.executable, str(ROOT / "main.py"), "voice"])
+    return True
+
+
+def ensure_tray() -> int:
+    """Start the tray process once (called by the panel on Windows)."""
+    if os.environ.get("DSH_NO_TRAY", "0") == "1":
+        return 0
+    pid = _read_pid("tray.pid")
+    if _pid_alive(pid):
+        return pid
+    proc = _spawn([sys.executable, str(ROOT / "main.py"), "tray"])
+    return proc.pid
+
+
+def _icon_image():
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.ellipse((2, 2, 62, 62), fill=(37, 99, 235, 255))
+    draw.rounded_rectangle((25, 12, 39, 36), radius=7, fill=(255, 255, 255, 255))
+    draw.arc((19, 20, 45, 44), 0, 180, fill=(255, 255, 255, 255), width=3)
+    draw.line((32, 44, 32, 52), fill=(255, 255, 255, 255), width=3)
+    draw.line((24, 52, 40, 52), fill=(255, 255, 255, 255), width=3)
+    return img
+
+
+def main(argv: list[str] | None = None) -> int:
+    if os.name != "nt":
+        print("tray 目前仅支持 Windows", file=sys.stderr)
+        return 2
+    try:
+        import pystray
+        from pystray import Menu, MenuItem
+    except Exception as error:  # noqa: BLE001
+        print("缺少 pystray/Pillow，无法启动托盘：" + str(error), file=sys.stderr)
+        return 2
+
+    existing = _read_pid("tray.pid")
+    if existing and existing != os.getpid() and _pid_alive(existing):
+        print("托盘已在运行 pid={}".format(existing))
+        return 0
+    _write_pid("tray.pid", os.getpid())
+
+    state = {"value": snapshot(), "icon": None}
+    stop = threading.Event()
+
+    def notify(message: str, title: str = "DSH MCP Bridge") -> None:
+        icon = state["icon"]
+        try:
+            if icon is not None:
+                icon.notify(message, title)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def open_panel(_icon=None, _item=None) -> None:
+        webbrowser.open(PANEL + "/")
+
+    def start_mcp(_icon=None, _item=None) -> None:
+        try:
+            result = _post(PANEL + "/api/http/start")
+            notify("MCP 服务已启动" if result.get("started") or result.get("running") else str(result)[:100])
+        except Exception:  # noqa: BLE001
+            try:
+                _spawn([sys.executable, str(ROOT / "main.py"), "http", "start"])
+                notify("正在启动 MCP 服务…")
+            except Exception as error:  # noqa: BLE001
+                notify("启动失败：" + str(error)[:100])
+        state["value"] = snapshot()
+
+    def stop_mcp(_icon=None, _item=None) -> None:
+        try:
+            result = _post(PANEL + "/api/http/stop", {})
+            if result.get("stopped"):
+                notify("MCP 服务已停止")
+            else:
+                reason = result.get("message") or str(result)[:120]
+                notify("未停止：" + str(reason)[:120])
+        except Exception:  # noqa: BLE001
+            try:
+                _spawn([sys.executable, str(ROOT / "main.py"), "http", "stop"])
+                notify("已请求停止 MCP 服务")
+            except Exception as error:  # noqa: BLE001
+                notify("停止失败：" + str(error)[:100])
+        state["value"] = snapshot()
+
+    def force_stop_mcp(_icon=None, _item=None) -> None:
+        try:
+            result = _post(PANEL + "/api/http/stop", {"force": True})
+            notify("MCP 已强制停止（只断开观察，不取消原生任务）" if result.get("stopped")
+                   else "强制停止失败：" + str(result)[:100])
+        except Exception as error:  # noqa: BLE001
+            notify("强制停止失败：" + str(error)[:100])
+        state["value"] = snapshot()
+
+    def voice_input(_icon=None, _item=None) -> None:
+        try:
+            if ensure_voice():
+                notify("语音输入窗口已打开")
+            else:
+                notify("语音输入窗口已在运行")
+        except Exception as error:  # noqa: BLE001
+            notify("打开语音窗口失败：" + str(error)[:100])
+
+    def quit_tray(_icon=None, _item=None) -> None:
+        stop.set()
+        icon = state["icon"]
+        if icon is not None:
+            icon.stop()
+
+    def build_menu():
+        snap = state["value"]
+        mcp_text = "MCP 服务：运行中 (pid {})".format(snap["mcp_pid"]) if snap["mcp"] else "MCP 服务：已停止"
+        web_text = "DSH Web：运行中（:{}）".format(snap["web_port"]) if snap["web"] else "DSH Web：未运行"
+        panel_text = "面板：运行中" if snap["panel"] else "面板：未连接"
+        active_text = "活动任务：{}".format(snap["active"]) if snap["panel"] else "活动任务：未知"
+        return Menu(
+            MenuItem(mcp_text, None, enabled=False),
+            MenuItem(web_text, None, enabled=False),
+            MenuItem(panel_text + " · " + active_text, None, enabled=False),
+            Menu.SEPARATOR,
+            MenuItem("打开面板", open_panel, default=True),
+            MenuItem("语音输入…", voice_input),
+            Menu.SEPARATOR,
+            MenuItem("启动 MCP 服务", start_mcp),
+            MenuItem("停止 MCP 服务", stop_mcp),
+            MenuItem("强制停止（仅断开观察）", force_stop_mcp),
+            Menu.SEPARATOR,
+            MenuItem("退出托盘", quit_tray),
+        )
+
+    icon = pystray.Icon("dsh-mcp-bridge", _icon_image(), "DSH MCP Bridge", build_menu())
+    state["icon"] = icon
+
+    def poll() -> None:
+        while not stop.is_set():
+            try:
+                snap = snapshot()
+                state["value"] = snap
+                icon.title = "DSH MCP: {} · DSH Web: {}".format(
+                    "运行中" if snap["mcp"] else "已停止",
+                    "运行中" if snap["web"] else "未运行")
+                icon.menu = build_menu()
+                icon.update_menu()
+            except Exception:  # noqa: BLE001
+                pass
+            stop.wait(4.0)
+
+    def setup(ic):
+        ic.visible = True
+        threading.Thread(target=poll, name="tray-poll", daemon=True).start()
+
+    try:
+        icon.run(setup=setup)
+    finally:
+        stop.set()
+        _remove_pid("tray.pid")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -12,6 +12,9 @@ dependencies = [
     "anyio>=4,<5",
 ]
 
+[project.optional-dependencies]
+voice = ["pystray>=0.19", "Pillow>=10", "sounddevice>=0.4"]
+
 [project.scripts]
 dsh-mcp-bridge = "libs.cli:main"
 
