@@ -103,3 +103,9 @@ python -B tests/live_v2_acceptance.py --transport http
 - 托管启动默认等待 **240 秒**（`DSH_WEB_START_TIMEOUT` 可调）；认证等待 45 秒。首次启动可能因 memos embedding 模型下载、windows-mcp 冷启动等超过 60 秒。
 - 超时会终止本次实例并提示调大 `DSH_WEB_START_TIMEOUT`；日志在 `data/state/web-launch.log`，退出信息在 `web-exit.json`。
 - 若 3080 已有实例在跑，面板应“连接”而不是再启动；不要同时用同一 DSH_HOME 起多个实例。
+
+## 会话文件路径查询（2.0.3+）
+
+- `libs/core/session_store.py`: `resolve_session_files(session_id)` 只读定位 `DSH_HOME/sessions/<bucket>/<session_id>/` 及 `session.v4.jsonl.zstd`；拒绝非法 ID/路径穿越，永远不读内容、不写盘。
+- 工具面：`dsh_session(action="path")`；description 与返回 `note` 都声明“只返回路径；操作会话文件须以生产环境为准、先备份/建回滚预案”。
+- 回归：`tests/test_session_path.py`（隔离临时 DSH_HOME，5 用例）；`tests/run_acceptance.py` 已包含。

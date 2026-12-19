@@ -69,7 +69,7 @@ DSH MCP Bridge 通过 DSH 自带的 Web RPC 完成上述事情，对外只暴露
 
 | 工具 | 主要 actions |
 | --- | --- |
-| `dsh_session` | create / list / search / detail / resume / attach / rename / close / cancel / fork / pin / unpin / archive / unarchive / queue_edit / queue_remove / queue_steer / interactions / interaction_reply |
+| `dsh_session` | create / list / search / detail / resume / attach / rename / close / cancel / fork / pin / unpin / archive / unarchive / queue_edit / queue_remove / queue_steer / interactions / interaction_reply / path（仅返回会话落盘路径） |
 | `dsh_task` | submit / list / status / wait / result / interrupt / close / release / watch / unwatch / reconnect |
 | `dsh_message` | send（文本/图片/文件）/ history / upload / attachment |
 | `dsh_runtime` | status / models / capabilities / control / jobs / skills / options |
@@ -205,6 +205,9 @@ Token 在 `data/state/http.token`（或启动时 `--token` 指定）：
 
 ## 13. 安全模型
 
+- `dsh_session(action="path")` 只返回会话文件路径，不读取/修改；如要操作会话文件，先备份并准备可回滚预案
+
+
 - 默认只监听 `127.0.0.1`；面板非回环访问需 `DSH_PANEL_TOKEN`
 - MCP 使用 Bearer Token（`data/state/http.token`）
 - 凭据用 Windows DPAPI 加密保存；**跨机不可解密**，需重新授权
@@ -287,7 +290,7 @@ Browser    ──HTTP────────▶ Control panel  :8765 ──┼�
 
 **Panel pages**: overview, tasks, Web sessions, prompt generator, memos, preamble, call log, backup/restore, services, MCP, workspaces, callbacks, self-check, logs.
 
-**MCP tools**: `dsh_session`, `dsh_task`, `dsh_message`, `dsh_runtime`, `dsh_event`, `dsh_workspace` — each routed by `action`.
+**MCP tools**: `dsh_session` (incl. `path` — file path lookup only), `dsh_task`, `dsh_message`, `dsh_runtime`, `dsh_event`, `dsh_workspace` — each routed by `action`.
 
 **Backup**: category-based archive, `manifest.json` + sha256, compare, restore with safety backup, optional schedule (off by default), cross-machine verification/fix.
 

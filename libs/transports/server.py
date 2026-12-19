@@ -21,11 +21,12 @@ from ..core.config import runtime_config
 from ..core.manager import Manager
 from ..core.policy import KNOWN_PERMISSION_PRESETS
 from ..core.platform import APP_NAME, APP_VERSION
+from ..core import session_store
 from ..core.projection import project_list, receipt, status as project_status
 
 INSTRUCTIONS = (
     "DSH MCP V2（6 个分类工具，参数路由）："
-    "dsh_session=会话创建/列表/详情/恢复/命名/接管/关闭/停止/分叉/置顶/归档/队列；"
+    "dsh_session=会话创建/列表/详情/恢复/命名/接管/关闭/停止/分叉/置顶/归档/队列/查询会话文件原始路径；"
     "dsh_task=任务提交(可建会话)/列表/状态/等待/结果/中断/关闭/释放/注册回调；"
     "dsh_message=发消息(文本/图片/文件)/历史分页/上传/附件；"
     "dsh_runtime=运行状态/模型/provider/权限预设/后台作业/Skills 文件/创建选项；"
@@ -52,12 +53,14 @@ _TOOL_DEFS: list[types.Tool] = [
             "resume 恢复会话（桥接任务 resume / Web 会话 attach）；attach 接管 Web 会话；"
             "rename 改名；close 关闭桥接记录；"
             "cancel 停止当前回合；fork 分叉；pin/unpin 置顶；archive/unarchive 归档/恢复；"
-            "queue_edit/queue_remove/queue_steer 管理排队消息；interactions 查看交互，interaction_enable/interaction_disable 控制本连接接收，interaction_reply 回答普通问题或拒绝/交回审批；模型沿用 Web 实际选择。"
+            "queue_edit/queue_remove/queue_steer 管理排队消息；interactions 查看交互，interaction_enable/interaction_disable 控制本连接接收，interaction_reply 回答普通问题或拒绝/交回审批；模型沿用 Web 实际选择；"
+            "path 只返回指定 DSH 会话在磁盘上的原始路径与文件信息（只读，不读取/修改/删除）。"
+            "注意：若调用方要对会话文件做操作，以生产环境为准，操作前必须备份并建立可回滚预案（复制会话目录/文件、记录校验、准备恢复步骤），确认失败可回滚后再执行，直接改坏会话文件会影响对应会话。"
         ),
         inputSchema={
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["create", "list", "search", "detail", "resume", "attach", "rename", "close", "cancel", "fork", "pin", "unpin", "archive", "unarchive", "queue_edit", "queue_remove", "queue_steer", "interactions", "interaction_enable", "interaction_disable", "interaction_reply"]},
+                "action": {"type": "string", "enum": ["create", "list", "search", "detail", "resume", "attach", "rename", "close", "cancel", "fork", "pin", "unpin", "archive", "unarchive", "queue_edit", "queue_remove", "queue_steer", "interactions", "interaction_enable", "interaction_disable", "interaction_reply", "path"]},
                 "session_id": {"type": "string"},
                 "cwd": {"type": "string"},
                 "workspace_id": {"type": "string"},
@@ -301,6 +304,10 @@ async def _dispatch_impl(manager: Manager, name: str, args: dict) -> Any:
                 sid, True, bool(args.get("stop_activity", False)), web_url)
         elif action == "unarchive":
             value = await manager.external.web_archive(sid, False, False, web_url)
+        elif action == "path":
+            if not sid:
+                raise ValueError("path 需要 session_id")
+            value = session_store.resolve_session_files(sid)
         elif action in ("queue_edit", "queue_remove", "queue_steer"):
             kind = {"queue_edit": "edit", "queue_remove": "remove", "queue_steer": "steer"}[action]
             value = await manager.external.web_queue(
