@@ -124,5 +124,11 @@ capabilities 的目录信息不证明工具已被 Agent 实际调用。区分配
 - 底部按钮顺序修正为：`重新整理`（左）→ `清空` → `发送`。
 - 悬浮球单击延迟一个系统双击间隔（`QApplication.doubleClickInterval()`）才触发录音；**双击只展开主窗口，绝不会误触开始/停止录音**（`_suppress_release` 防第二次 release 触发）。
 - 托盘左键/双击默认项=语音输入；`voice_input` 1.2 秒去重，避免双击触发两次启动；语音进程增加单实例检查（已有可见窗口则直接退出）。
-- 会话/工作区下拉：弹窗实际容器高度钳制为可用屏幕高度 70%（`ColorComboBox.showPopup` 后调整容器）；行高 36px、字号 13px；非选中行按工作区着色；**当前选中行文字为普通白色，背景为柔和黄色 `#C9B458`**（不再用刺眼的亮黄）；列表右侧显示**蓝色垂直滚动条**（当条目超过弹窗上限时 `ScrollBarAlwaysOn`，10px 宽、亮蓝色滑块）；关闭状态的当前项文字不再按工作区着色。
+- 会话/工作区下拉：弹窗实际容器高度钳制为可用屏幕高度 70%（`ColorComboBox.showPopup` 后调整容器）；行高 36px、字号 13px；非选中行按工作区着色；**选中行恢复原主题蓝色高亮（不使用黄色）**，非选中行按工作区着色；列表右侧显示**蓝色垂直滚动条**（当条目超过弹窗上限时 `ScrollBarAlwaysOn`，10px 宽、亮蓝色滑块）；关闭状态的当前项文字不再按工作区着色。
 - 录音时“正在聆听”提示显示**静音倒计时**：未检测到声音时 `未检测到声音 · N 秒后自动停止 · 请检查麦克风`，有声音时 `正在接收声音 · 已捕获 N 段 · 静音倒计时 N 秒`；重设 `idle_stop`（默认 30 秒，面板可改）。
+
+### LLM 测试拒绝诊断（2.0.11）
+
+- `ollama_correct` 拒绝时也返回实际模型、最后尝试的 tok/s 与 eval_count；`optimize` 增加 `llm_attempted_model/llm_tokens_per_second/llm_eval_count/llm_seconds`；`/api/voice/llm/test` 返回真实模型与速度。
+- 面板测试结果：未采用时说明“模型输出未通过保留原意校验（仅保留约 N% 有效内容），已回退规则整理”，并保留完整 `llm_attempt` 日志（coverage/missing/output_preview）。
+- 模型下拉过滤含 `embed` 的嵌入模型，避免误选 embeddinggemma；推荐 gemma3:latest（短文本清理），长上下文提示词优化另需 DeepSeek V4 级模型。

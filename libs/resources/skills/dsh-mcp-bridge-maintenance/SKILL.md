@@ -181,6 +181,12 @@ python -B tests/live_v2_acceptance.py --transport http
 - 悬浮球点击：`mouseReleaseEvent` 不直接调用 `_ball_activated`，而是启动 `_click_timer`（间隔 `QApplication.doubleClickInterval()`，默认 500ms）；`mousePressEvent` 停止计时器并重置 `_suppress_release`；`mouseDoubleClickEvent` 停止计时器、置 `_suppress_release=True` 并只 `restore_from_ball()`；`_emit_click` 才调用 owner。实测 QTest 双击 `calls=[]`（未录音）、单击 500ms 后 `calls=['start']`。
 - 托盘 `voice_input` 记录 `state["last_voice"]`，1.2s 内重复调用直接 return；`voice_client.main()` 先检查 `voice.pid`：若旧进程有可见窗口直接退出（单实例），无可见窗口则 SIGTERM 旧进程再启动。
 - `ColorComboBox.showPopup()`：`maxVisibleItems = min(limit, count)`，`limit = int(available.height()*0.70/36)`；由于 Windows/Fusion 会把弹窗拉到屏幕高度，super 之后取得 `view().window()`，超过 `available*0.70` 时 `setMaximumHeight` + `resize`，并按 available 区域重新 move。实测屏幕可用高 1019 → 弹窗 713（0.70），maxVisibleItems=19。
-- `WorkspaceItemDelegate.sizeHint` 最小高 36；`paint` 选中行 `fillRect(option.rect, QColor("#C9B458"))` + 文本 `#F8FAFC`（不按工作区着色），其余行使用 item 的 ForegroundRole 着色；`QComboBox` 当前项不再设置彩色 stylesheet。弹窗样式 `selection-background-color: #C9B458; font-size: 13px; 并为 QAbstractItemView 的 QScrollBar 设置 10px 宽、蓝色滑块、无箭头`。
+- `WorkspaceItemDelegate.sizeHint` 最小高 36；`paint` 不再自定义选中背景（删除黄色填充），选中行使用 QSS `selection-background-color:#2563EB` + 白色高亮文字（与原下拉一致），其余行使用 item 的 ForegroundRole 着色；`QComboBox` 当前项不再设置彩色 stylesheet。弹窗样式 `selection-background-color: #2563EB; font-size: 13px; 并为 QAbstractItemView 的 QScrollBar 设置 10px 宽、蓝色滑块、无箭头`。
 - `_tick` 录音分支：`remaining = ceil(idle_stop_seconds - (now-_last_loud))`，每 tick 更新 `未检测到声音 · N 秒后自动停止` 或 `正在接收声音 · 已捕获 N 段 · 静音倒计时 N 秒`；关闭自动停止时提示不会自动停止。
 - 测试脚本（临时）：自适应 426→320→430；手动改 620×900 后 minimize/restore → 620×430；下拉 70%；倒计时 55 秒/60 秒；双击不录音、单击触发。
+
+### LLM 测试拒绝诊断（2.0.11）
+
+- `ollama_correct` 拒绝时也返回实际模型、最后尝试的 tok/s 与 eval_count；`optimize` 增加 `llm_attempted_model/llm_tokens_per_second/llm_eval_count/llm_seconds`；`/api/voice/llm/test` 返回真实模型与速度。
+- 面板测试结果：未采用时说明“模型输出未通过保留原意校验（仅保留约 N% 有效内容），已回退规则整理”，并保留完整 `llm_attempt` 日志（coverage/missing/output_preview）。
+- 模型下拉过滤含 `embed` 的嵌入模型，避免误选 embeddinggemma；推荐 gemma3:latest（短文本清理），长上下文提示词优化另需 DeepSeek V4 级模型。
