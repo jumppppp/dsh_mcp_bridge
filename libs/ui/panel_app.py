@@ -3971,7 +3971,7 @@ async function renderVoice(){
     </tr>`;
   }).join("");
   $("view").innerHTML = `
-    <div class="panel"><h2>语音输入设置 <span class="muted small">写入 data/state/voice-settings.json；提示词/模型下次打开语音窗口生效，置顶/透明度实时同步</span></h2><div class="body">
+    <div class="panel"><h2>语音输入设置 <span class="muted small">写入 data/state/voice-settings.json；提示词/模型保存后下一次整理立即生效，置顶/透明度实时同步</span></h2><div class="body">
       <div class="field"><label>全局附加提示词（放在消息最前）</label><textarea id="vGlobalPrompt" style="min-height:76px">${esc(settings.global_prompt || "")}</textarea></div>
       <div class="grid2">
         <div class="field"><label>默认发送模式</label><select id="vMode">
@@ -4030,7 +4030,7 @@ async function renderVoice(){
     try {
       await api("/api/voice/settings", {method: "PUT", body: JSON.stringify(next)});
       toast("语音设置已保存");
-      $("vVoiceStatus").textContent = "已保存（语音窗口重新打开后应用提示词/模型；置顶/透明度实时同步）";
+      $("vVoiceStatus").textContent = "已保存（提示词/模型下一次整理立即生效；置顶/透明度实时同步）";
     } catch(error) { if(error.name === "StaleView") return; toast("保存失败：" + error.message, true); }
   };
   $("vTestLlm").onclick = async () => {

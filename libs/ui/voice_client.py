@@ -437,6 +437,7 @@ class VoiceWindow(QWidget):
         self._orig_base = ""
         self._opt_base = ""
         self._auto_note = False
+        self._global_prompt_dirty = False
         self._ws_colors: dict[str, str] = {}
         self._build_ui()
         self._events.connect(self._on_event)
@@ -465,8 +466,42 @@ class VoiceWindow(QWidget):
                     "llm": {"enabled": True}}
 
     def _save_settings(self) -> None:
+        """Save client-owned settings while preserving panel edits (LLM config, system prompt, examples)."""
+        payload = dict(self.settings)
+        fresh = None
         try:
-            api("/api/voice/settings", "PUT", self.settings)
+            fresh = api("/api/voice/settings")
+        except Exception:  # noqa: BLE001
+            fresh = None
+        if isinstance(fresh, dict):
+            payload["language"] = fresh.get("language", payload.get("language", "auto"))
+            fresh_llm = fresh.get("llm") or {}
+            local_llm = payload.get("llm") or {}
+            merged_llm = dict(fresh_llm)
+            merged_llm["enabled"] = bool(local_llm.get("enabled", fresh_llm.get("enabled", True)))
+            payload["llm"] = merged_llm
+            if not getattr(self, "_global_prompt_dirty", False):
+                payload["global_prompt"] = fresh.get("global_prompt", payload.get("global_prompt", ""))
+            prompts = dict(fresh.get("session_prompts") or {})
+            if self.current_session:
+                sid = str(self.current_session.get("session_id") or "")
+                if sid:
+                    prompts[sid] = self.prompt_edit.toPlainText().strip()
+            payload["session_prompts"] = prompts
+            win = dict(fresh.get("window") or {})
+            if hasattr(self, "alpha_slider"):
+                win["alpha"] = round(self.alpha_slider.value() / 100.0, 2)
+                win["topmost"] = bool(self.top_var)
+                win["options_open"] = bool(self.more_btn.isChecked())
+                win["geometry"] = "+{}+{}".format(self.x(), self.y())
+                if hasattr(self, "ball"):
+                    win["ball_pos"] = "+{}+{}".format(self.ball.x(), self.ball.y())
+                if getattr(self, "_user_sized", False):
+                    win["size"] = "{}x{}".format(self.width(), self.height())
+            payload["window"] = win
+        try:
+            api("/api/voice/settings", "PUT", payload)
+            self._global_prompt_dirty = False
         except Exception:  # noqa: BLE001
             pass
 
@@ -861,6 +896,10 @@ class VoiceWindow(QWidget):
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
+        language = str((data or {}).get("language") or "")
+        if language and language != getattr(self, "language", ""):
+            self.language = language
+            self.settings["language"] = language
         window = (data or {}).get("window") or {}
         want = bool(window.get("topmost", self.top_var))
         if want != self.top_var:
@@ -1047,6 +1086,7 @@ class VoiceWindow(QWidget):
 
     def _set_global_prompt(self) -> None:
         self.settings["global_prompt"] = self.prompt_edit.toPlainText().strip()
+        self._global_prompt_dirty = True
         self._save_settings()
         self._flash("已保存为全局默认提示词")
 
